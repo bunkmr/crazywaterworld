@@ -187,9 +187,4 @@ npm run sync-art -- --fetch
 - [前端架构与迁移](docs/frontend-architecture.md)：界面开发与验证约定。
 - [专题文档索引](docs/console-guide.md#项目文档)：联盟、活动、硅矿及其他玩法说明。
 
-## 反馈与交流
-
-- [提交 Issue](https://github.com/bunkmr/crazywaterworld/issues/new)：问题反馈与功能建议。
-- [QQ 群 560376980](https://qm.qq.com/q/Djwu07B9PU)：使用交流。
-
 项目采用自定义的学习交流使用许可，仅允许非商业性的学习、技术研究、教学和交流用途；商业使用须取得相应权利人的书面授权。第三方组件按各自适用的许可执行，详见 [许可证](LICENSE)。
