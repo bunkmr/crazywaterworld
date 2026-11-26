@@ -6,20 +6,20 @@ import { serviceCargo } from '../src/cargo.mjs';
 import { runBaseAutomation } from '../src/base-automation.mjs';
 import { createActionGuard } from '../src/automation-policy.mjs';
 import { createUsageLedger, defaultSettings } from '../src/automation-settings.mjs';
-import { beginOrderMaterialSpend, cancelOrderMaterialSpend, readOrderReservedStock } from '../src/order-reservations.mjs';
+import { beginOrderMaterialSpend, cancelOrderMaterialSpend, pendingOrderMaterialSpends, readOrderReservedStock } from '../src/order-reservations.mjs';
 import { SPEED_UP_ITEM } from '../src/world.mjs';
 
 const now = () => Math.floor(Date.now() / 1000);
 const asset = (id, num) => ({ type: 0, id, num });
 const config = { tables: { CargoUnlockCfg: { data: [{ index: 1, playerLevel: 9 }] } }, materialName: id => id };
-const names = ['OnWater', 'AllItem', 'WeekInfo', 'WeekOrderInfo', 'CargoShips', 'MuseumStartExplore'];
+const names = ['OnWater', 'AllItem', 'WeekInfo', 'WeekOrderInfo', 'CargoShips', 'MuseumInfo', 'MuseumStartExplore'];
 const protocol = Object.fromEntries(names.flatMap(name => [[name + 'Request', true], [name + 'Response', true]]));
 const tempRoot = path.resolve(os.tmpdir());
 let serial = 960000;
 
 function fixture(directory) {
   const player = { playerId: ++serial, worldId: 1000001, guildId: 10, level: 30 };
-  const settings = defaultSettings(); settings.cargo.enabled = true; settings.museum.enabled = true;
+  const settings = defaultSettings(); settings.loop.world = settings.cargo.enabled = settings.museum.runEnabled = settings.museum.enabled = true;
   const ledger = createUsageLedger(String(player.playerId), { file: path.join(directory, String(player.playerId) + '.json') });
   return {
     player, settings, ledger, connected: true, running: true, stale: true,
@@ -37,10 +37,14 @@ function fixture(directory) {
         case 'OnWaterRequest': return { building: [], workerOrder: structuredClone(this.resident) };
         case 'WeekInfoRequest': return { activityTime: structuredClone(this.week) };
         case 'WeekOrderInfoRequest': return { order: structuredClone(this.weekOrder), isGotFinal: false };
+        case 'MuseumInfoRequest': return { exploreStages: [{ stageId: 1, progress: 0,
+          expedition: !this.stale && this.expedition ? structuredClone(this.expedition)
+            : { startTime: 0, endTime: 0, heroIds: [], factor: 1, cost: { asset: [asset('fish', this.museumCost)] } } }] };
         case 'MuseumStartExploreRequest':
           this.writes.push(name);
           this.actual.set('fish', this.actual.get('fish') - this.museumCost);
-          return { expedition: { endTime: now() + 3600 } };
+          this.expedition = { startTime: now(), endTime: now() + 3600, heroIds: [...body.heroIds], factor: body.factor };
+          return { expedition: structuredClone(this.expedition) };
         case 'FillCargoShipRequest': {
           this.writes.push(name); this.failBefore(name);
           const ship = this.ships.find(row => row.index === body.shipIndex);
@@ -114,19 +118,31 @@ export async function testMaterialMigration() {
       await oldFirst.read();
     }
 
+    const priority = fixture(directory);
+    priority.ships[0].orderItem = [asset('fish', 1), asset('fish', 1), asset('wood', 1)]
+      .map(item => ({ filled: false, asset: item }));
+    await priority.cargo({ cargoLoadLimits: new Map([['fish', 0]]) });
+    assert.deepEqual(priority.ships[0].orderItem.map(item => item.filled), [false, false, true]);
+    priority.stale = false;
+    await priority.cargo({ cargoLoadLimits: new Map([['fish', 1]]) });
+    assert.deepEqual(priority.ships[0].orderItem.map(item => item.filled), [true, false, true]);
+    await priority.read();
+
     const cargoFirst = fixture(directory);
     cargoFirst.ships[0].orderItem = [2, 3].map(num => ({ filled: false, asset: asset('fish', num) }));
+    cargoFirst.inventory = items => { if (cargoFirst.writes.length) throw new Error('消费后库存暂不可读'); return items; };
     await cargoFirst.cargo();
     assert.equal(cargoFirst.actual.get('fish'), 15, 'duplicate cargo materials aggregate into one shared debit');
     assert.equal(cargoFirst.prepared[0].request, 'FillCargoShipRequest');
     assert.equal(cargoFirst.ledger.snapshot().counters.cargoLoads, 1);
     assert.equal(cargoFirst.ledger.snapshot().uncertain, 0, 'acknowledged loading confirms the counter but still holds the inventory debit');
-    await assert.rejects(cargoFirst.read(), /扣款尚未确认/);
-    await assert.rejects(Object.create(cargoFirst).read(), /扣款尚未确认/);
+    await assert.rejects(cargoFirst.read(), /库存暂不可读/);
+    await assert.rejects(Object.create(cargoFirst).read(), /库存暂不可读/);
     const other = fixture(directory);
     await other.cargo(); other.stale = false; await other.read();
     assert.deepEqual(other.writes, ['FillCargoShipRequest'], 'another account has its own material barrier');
     cargoFirst.stale = false;
+    delete cargoFirst.inventory;
     assert.equal((await cargoFirst.read()).available.get('fish'), 15);
     const resumed = beginOrderMaterialSpend(cargoFirst.player, [{ id: 'fish', have: 15, need: 1 }], 'legacy resumed');
     cancelOrderMaterialSpend(resumed);
@@ -143,14 +159,16 @@ export async function testMaterialMigration() {
     for (const failure of ['timeout', 'lost', 'unattributed', 'unrelated']) {
       const uncertain = fixture(directory); uncertain.failure = failure;
       await assert.rejects(uncertain.cargo());
-      await assert.rejects(uncertain.read(), /扣款尚未确认/, failure + ' must retain its cross-module debit');
       assert.equal(uncertain.ledger.snapshot().counters.cargoLoads, 1);
       assert.equal(uncertain.ledger.snapshot().uncertain, 1);
-      assert.equal(uncertain.cancelled.length, 0);
+      assert.equal(uncertain.cancelled.length, 1, '未知请求也必须结束日志生命周期');
+      assert.equal(uncertain.cancelled[0].details.notSent, false, '未知收尾不能证明原写未发送');
+      assert.equal(pendingOrderMaterialSpends(uncertain.player).length, 1, '未知收尾继续保留材料占用');
       if (failure === 'lost') {
         uncertain.stale = false;
-        assert.equal((await uncertain.read()).available.get('fish'), 15, 'inventory synchronization recovers a lost reply');
-      }
+        assert.equal((await uncertain.read()).available.get('fish'), 15, 'matching filled slots followed by complete inventory recover a lost reply');
+        assert.equal(uncertain.ledger.snapshot().uncertain, 0);
+      } else await assert.rejects(uncertain.read(), /扣款尚未确认/, failure + ' must retain its cross-module debit');
     }
 
     for (const stop of ['pause', 'setting']) {
@@ -171,10 +189,8 @@ export async function testMaterialMigration() {
       assert.equal(speed.prepared[0].request, 'SpeedUpShipRequest');
       assert.deepEqual(speed.writes, ['SpeedUpShipRequest']);
       if (failure === 'refused') await speed.read();
-      else {
-        await assert.rejects(speed.read(), /扣款尚未确认/, 'speed-up items also share the material barrier');
-        if (!failure) { speed.stale = false; await speed.read(); }
-      }
+      else if (failure) await assert.rejects(speed.read(), /扣款尚未确认/, 'unconfirmed speed-up retains its material reservation');
+      else { speed.stale = false; await speed.read(); }
     }
     const stoppedSpeed = fixture(directory); stoppedSpeed.ships[0].status = 1; stoppedSpeed.ships[0].arriveTime = now() + 3600;
     stoppedSpeed.afterBefore = () => { stoppedSpeed.running = false; };
@@ -206,7 +222,7 @@ export async function testMaterialMigration() {
     museum.weekOrder = [asset('fish', 5)];
     const blocked = await museum.museum(6);
     assert.equal(blocked[0].ok, false);
-    assert.match(blocked[0].error, /周订单.*贸易港.*居民订单/);
+    assert.match(blocked[0].error, /商人订单.*贸易港.*居民订单/);
     assert.deepEqual(museum.writes, []);
     assert((await museum.museum(5))[0].ok, 'only stock beyond all three order reservations is available to a new expedition');
     await assert.rejects(museum.read(), /扣款尚未确认/);

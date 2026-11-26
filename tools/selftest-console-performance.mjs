@@ -14,11 +14,13 @@ process.env.CW_CONFIG_PACK = path.join(dir, 'config.json');
 fs.writeFileSync(process.env.CW_CONFIG_PACK, '[]');
 
 const { GameClient } = await import('../src/client.mjs');
+const { createLoopScheduler } = await import('../src/loop-scheduler.mjs');
 const { loadProtocol } = await import('../src/proto.mjs');
 const { decodePng, encodePng, cropIcon, shrink, iconThumb } = await import('../src/art-thumbs.mjs');
 const { saveStore } = await import('../src/accounts.mjs');
 const { createConsole, findAppBrowser } = await import('../src/server.mjs');
 const { PAGE } = await import('../src/page.mjs');
+const { renderVersionedPage } = await import('../src/console-version.mjs');
 
 let count = 0;
 const test = async (name, fn) => { await fn(); count++; console.log('通过：' + name); };
@@ -118,8 +120,73 @@ await test('sendWatch 同样被拦住；断线时读取和被拦请求都明确�
   await blocker;
 });
 
+await test('暂停发生在插入读取期间，未发送的城池操作明确取消', async () => {
+  const { client, sent, respond } = makeClient();
+  let paused = false;
+  const read = client.interleaveRead(() => client.request('MonthCardRequest', {}, 'MonthCardResponse'));
+  await sleep(1);
+  const watch = client.sendWatch('DeclareWarRequest', { cityId: 1 }, {
+    beforeSend() { if (paused) throw Error('账号已暂停'); }
+  });
+  paused = true;
+  respond('MonthCardResponse');
+  await Promise.all([read, assert.rejects(watch, error => error.notSent && /暂停/.test(error.message))]);
+  assert.deepEqual(sent, ['MonthCardRequest']);
+});
+
+await test('主轮跨扫描期限时等待在途回包，并发查货轮和宣战，整批结束后再放行普通请求', async () => {
+  const { client, sent, respond } = makeClient();
+  const scheduler = createLoopScheduler({ client });
+  const until = async predicate => {
+    const deadline = Date.now() + 2000;
+    while (!predicate() && Date.now() < deadline) await sleep(2);
+    assert(predicate(), '等待模拟连接上的事件超时');
+  };
+  const scans = ['TreasureLootList', 'WarDeclaration'].map(stem => scheduler.scanTask({
+    enabled: () => true, intervalMs: () => 60000,
+    observe: () => client.request(stem + 'Request', {}, stem + 'Response', 1000).then(() => []),
+  }));
+  let resume, stepEnded = false;
+  const paused = new Promise(resolve => { resume = resolve; });
+  async function* steps() {
+    await client.request('AllItemRequest', {}, 'AllItemResponse');
+    await paused;
+    stepEnded = true;
+    yield;
+  }
+  const nextAt = () => Math.min(...scans.map(scan => scan.nextAt()));
+  let first = true;
+  const runPending = async () => {
+    const boundary = first ? [(Math.floor(Date.now() / 1000) + 1)] : [];
+    first = false;
+    for (const scan of scans) await scan.check(() => boundary);
+  };
+  const main = scheduler.runSteps(steps(), { nextAt, runPending, afterStep() {} });
+  try {
+    await until(() => client.readGate !== null);
+    assert.deepEqual(sent, ['AllItemRequest']);
+    respond('AllItemResponse');
+    await until(() => sent.includes('WarDeclarationRequest'));
+    assert.deepEqual(sent, ['AllItemRequest', 'TreasureLootListRequest', 'WarDeclarationRequest']);
+    assert.equal(stepEnded, false);
+    const next = client.request('MyFleetsRequest', {}, 'MyFleetsResponse');
+    client.attributePrompt({ args: ['模拟查询被拒'] });
+    await sleep(5);
+    assert(!sent.includes('MyFleetsRequest'), '单条读取失败后仍应等待同批另一条回包');
+    respond('WarDeclarationResponse');
+    await until(() => sent.includes('MyFleetsRequest'));
+    respond('MyFleetsResponse'); await next;
+  } finally {
+    resume();
+    await main;
+    scheduler.dispose();
+  }
+});
+
 // ---- 控制台路由 ----
 const live = new Set();
+const gameRequest = GameClient.prototype.request;
+const gameWatch = GameClient.prototype.sendWatch;
 const realConnected = Object.getOwnPropertyDescriptor(GameClient.prototype, 'connected');
 Object.defineProperty(GameClient.prototype, 'connected', { configurable: true, get() { return live.has(this); } });
 GameClient.prototype.connect = async function () {
@@ -131,7 +198,7 @@ GameClient.prototype.request = async () => ({});
 GameClient.prototype.sendWatch = async () => ({});
 GameClient.prototype.stop = function () { this.stopping = true; live.delete(this); };
 
-saveStore({ activeId: 'a', accounts: [{ id: 'a', url: 'ws://invalid.invalid', login: {} }] });
+saveStore({ activeId: 'a', accounts: [{ id: 'a', url: 'ws://invalid.invalid', login: {}, automation: { autoStart: false } }] });
 const app = createConsole({ port: 0 });
 await app.listen();
 const port = app.server.address().port;
@@ -148,14 +215,22 @@ await test('首页带 gzip 和 ETag，重新验证返回 304；不支持压缩�
   const zipped = await raw('/', { 'accept-encoding': 'gzip' });
   assert.equal(zipped.headers['content-encoding'], 'gzip');
   assert.equal(zipped.headers['cache-control'], 'no-cache');
-  assert.equal(zlib.gunzipSync(zipped.body).toString(), PAGE);
+  assert.equal(zlib.gunzipSync(zipped.body).toString(), renderVersionedPage(PAGE, zipped.headers['x-cw-console-version']));
   assert.ok(zipped.body.length < Buffer.byteLength(PAGE) / 3, '压缩后应明显变小');
   const again = await raw('/', { 'if-none-match': zipped.headers.etag });
   assert.equal(again.status, 304);
   assert.equal(again.body.length, 0);
   const plain = await raw('/');
   assert.equal(plain.headers['content-encoding'], undefined);
-  assert.equal(plain.body.toString(), PAGE);
+  assert.equal(plain.body.toString(), renderVersionedPage(PAGE, plain.headers['x-cw-console-version']));
+});
+
+await test('活动页移除材料来源查询及专用接口', async () => {
+  assert.doesNotMatch(PAGE, /材料来源查询|source-query|source-results|sourceIndex|renderSourceSearch|\/api\/material-sources/);
+  assert.match(PAGE, /id="activities-refresh"/);
+  assert.match(PAGE, /id="activity-panel"/);
+  const removed = await raw('/api/material-sources');
+  assert.equal(removed.status, 404);
 });
 
 await test('较大的 JSON 按需压缩，小响应不压缩', async () => {
@@ -189,6 +264,52 @@ await test('挂机占着队列时：页面读取不排在整轮之后，写操�
   finishRound();
   session.queueTail = null;
   await write;
+});
+
+await test('活动页刷新与排产共用连接时，榜单拒绝只交给榜单，同账号并发刷新只读一轮', async () => {
+  const session = app.sessions.get('a'), client = session.client;
+  let finishRound, releaseCalendar, markStarted;
+  session.queueTail = new Promise(resolve => { finishRound = resolve; });
+  const calendar = new Promise(resolve => { releaseCalendar = resolve; });
+  const started = new Promise(resolve => { markStarted = resolve; });
+  let calendars = 0;
+  client.request = async (name, body, response) => {
+    if (name === 'WeekInfoRequest') {
+      calendars++;
+      markStarted();
+      await calendar;
+    }
+    if (name === 'OpenRankInfoRequest') {
+      const reply = gameRequest.call(client, name, body, response, 300);
+      queueMicrotask(() => client.attributePrompt({ args: ['open rank forbidden'] }));
+      return reply;
+    }
+    return {};
+  };
+  const refresh = () => fetch(url('/api/activities?account=a'), { signal: AbortSignal.timeout(4000) }).then(r => r.json());
+  try {
+    const first = refresh();
+    await started;
+    const arrived = new Promise(resolve => app.server.once('request', req => req.once('end', resolve)));
+    const second = refresh();
+    await arrived;
+    const production = gameWatch.call(client, 'StartFactoryProduceRequest', {}, { window: 50 })
+      .then(() => 'ok', error => error.message);
+    releaseCalendar();
+    const [left, right] = await Promise.all([first, second]);
+    assert.equal(await production, 'ok', '未开放的榜单回包不能拒绝排产');
+    assert.ok(Array.isArray(left.activities));
+    assert.equal(left.status.openrank, undefined, '所有榜单均未开放，应当正常完成查询');
+    assert.deepEqual(left, right);
+    assert.equal(calendars, 1);
+    await refresh();
+    assert.equal(calendars, 2, '上一轮结束后的刷新需要读取最新进度');
+  } finally {
+    releaseCalendar();
+    finishRound();
+    session.queueTail = null;
+    delete client.request;
+  }
 });
 
 await test('页面读取在队列空闲时照常走账号队列', async () => {
@@ -265,7 +386,7 @@ await test('按安装位置找 Edge/Chrome，找不到时不返回假路径', ()
 
 // ---- 页面标记 ----
 await test('运行时用到的组件模板都存在', () => {
-  const sources = ['src/page.mjs', 'src/settings-ui.js', 'src/ui/progression.js', 'src/ui/activities.js', 'src/gift-codes-ui.js', 'src/activity-rankings-ui.js', 'src/activity-statistics-ui.js', 'src/inventory-ui.js', 'src/world-map-ui.js'];
+  const sources = ['src/page.mjs', 'src/settings-ui.js', 'src/ui/progression.js', 'src/ui/activities.js', 'src/gift-codes-ui.js', 'src/inventory-ui.js', 'src/world-map-ui.js'];
   const ids = new Set(sources.flatMap(file => [...fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8').matchAll(/component\('(ui-[a-z-]+)'\)/g)].map(match => match[1])));
   for (const id of ['ui-table', 'ui-button', 'ui-select', 'ui-badge', 'ui-number', 'ui-event-switch']) assert.ok(ids.has(id) || id === 'ui-button', id);
   for (const id of ids) assert.ok(PAGE.includes('<template id="' + id + '">'), '缺少模板 ' + id);
@@ -280,12 +401,15 @@ await test('样式按 shadcn/ui 分层：组件默认值低于页面布局，工
   assert.ok(!/--(ink|teal|line|surface)\b/.test(console_), '不再使用旧配色变量');
 });
 
-await test('首屏不依赖图集，导航七项带手机短名，脚本可解析', () => {
+await test('首屏不依赖图集，八项主导航带手机短名，聊天归入杂项，脚本可解析', () => {
   for (const script of PAGE.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)) new vm.Script(script[1]);
   const body = PAGE.slice(PAGE.indexOf('<body>'), PAGE.indexOf('<script>'));
   assert.ok(!body.includes('/api/art/atlas/'), '静态标记不能引用整张图集');
-  assert.equal((body.match(/class="nav-tab"/g) ?? []).length, 7);
-  assert.equal((body.match(/class="nav-short"/g) ?? []).length, 7);
+  assert.equal((body.match(/class="nav-tab"/g) ?? []).length, 8);
+  assert.equal((body.match(/class="nav-short"/g) ?? []).length, 8);
+  assert.ok(!body.includes('data-tab="chat"'));
+  assert.ok(body.includes('data-resource-tab="chat"'));
+  assert.ok(!body.includes('data-tab="idle"'), '挂机开关已并入游戏配置，不恢复旧导航');
   assert.ok(PAGE.includes('viewport-fit=cover'));
   assert.ok(PAGE.includes('table-stack'));
   assert.ok(PAGE.includes('id="world-map-pan"'));

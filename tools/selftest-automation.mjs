@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
-import { automationTasks, defaultFishingGoldReserve } from '../src/automation.mjs';
+import { automationTasks, taskSettings } from '../src/automation.mjs';
 import { surveyDailies, runDailies } from '../src/dailies.mjs';
 import { runWorld } from '../src/world.mjs';
 import { runLoop } from '../src/loop.mjs';
@@ -23,6 +23,14 @@ fs.writeFileSync(process.env.CW_CONFIG_PACK, JSON.stringify([
   [1, 'ItemCfg', { data: [{ id: '烤鱼', show_name: '烤鱼' }] }],
   [2, 'ResourceCfg', { data: [{ id: 'GOLD', show_name: '金币' }] }],
   [3, 'WorkerBaseCfg', { data: [{ id: 1, showName: '居民甲' }, { id: 2, showName: '居民乙' }] }],
+  [4, 'BuildingCfg', { data: [
+    { buildingType: '食品厂', name: '食品厂' },
+    { buildingType: '活动工厂', name: '活动工坊' },
+    { buildingType: '农田', name: '农田' },
+  ] }],
+  [5, 'BuildingProduceParamCfg', { data: [{ paramName: '制造位上限', paramValue: 6 }] }],
+  [6, 'BuildingProduceCfg', { data: [{ itemId: '烤鱼', buildType: '食品厂', unlockLevel: 1, produceTime: 60 }] }],
+  [7, 'GameParamCfg', { data: [{ paramName: '产品存量初始上限', paramValue: 50 }] }],
 ]));
 const { saveStore, DATA_DIR } = await import('../src/accounts.mjs');
 assert.equal(DATA_DIR, dir);
@@ -30,7 +38,10 @@ const { GameClient } = await import('../src/client.mjs');
 const { createConsole } = await import('../src/server.mjs');
 let logins = 0;
 let finishedLogins = 0;
-GameClient.prototype.connect = async () => { logins++; return { playerInfo: {} }; };
+const live = new Set();
+Object.defineProperty(GameClient.prototype, 'connected', { get() { return live.has(this); } });
+GameClient.prototype.connect = async function () { logins++; this.stopping = false; live.add(this); return { playerInfo: {} }; };
+GameClient.prototype.stop = function () { this.stopping = true; live.delete(this); };
 GameClient.prototype.send = function (name) {
   assert.equal(name, 'LoginFinishRequest');
   finishedLogins++;
@@ -58,26 +69,36 @@ async function api(id, route, payload) {
   return res.json();
 }
 try {
+  assert(automationTasks.every(task => task.initial === false), '所有新账号任务默认关闭');
+  assert(Object.values(taskSettings()).every(enabled => enabled === false));
+  assert(Object.values(taskSettings(null)).every(enabled => enabled === false));
+  assert.deepEqual(Object.entries(taskSettings({ mail: true, collect: false, build: 'true' }))
+    .filter(([, enabled]) => enabled).map(([key]) => key), ['mail'], '只保留用户明确开启的任务');
   await open();
   assert.equal((await api('a', '')).running, true);
   assert.equal(finishedLogins, logins);
   assert.equal(app.sessions.get('a').client.festivals[0].type, '捞尸人联动活动');
+  const session = app.sessions.get('a');
+  const rewards = rewardSchedule(session.client);
+  rewards.observe('orderDaily', '已领完本日全部档位');
+  session.loop.controlStatus ??= new Map();
+  session.loop.controlStatus.set('orderDaily', { state: 'sent', text: '每日订单 40 单档位奖励',
+    checkedAt: rewards.status('orderDaily').checkedAt });
+  const rewardControl = (await api('a', '')).controls.find(control => control.key === 'resident.rewards');
+  assert.equal(rewardControl.observation.text, '已领完本日全部档位', '同秒回读覆盖之前的发送日志');
+  assert.equal(rewardControl.observation.state, 'waiting');
   const request = (route, payload) => fetch('http://127.0.0.1:' + app.server.address().port + '/api/' + route + '?account=a',
     payload && { method: 'POST', body: JSON.stringify(payload) });
   const player = app.sessions.get('a').player;
   app.sessions.get('a').client.emit('message', { name: 'SCPlayerExpUpdate', body: { level: 7, exp: 100 } });
   assert.equal(player.level, 7);
-  assert.equal((await api('a', '')).fishingGoldReserve, defaultFishingGoldReserve);
   assert.equal((await api('a', '')).tasks.find(t => t.key === 'fishEnhance').enabled, false);
-  await api('a', '/fishing-reserve', { fishingGoldReserve: 12500 });
-  assert.equal((await request('loop/fishing-reserve', { fishingGoldReserve: -1 })).status, 400);
-  assert.equal((await api('b', '')).fishingGoldReserve, defaultFishingGoldReserve);
+  assert.equal((await request('loop/fishing-reserve', { fishingGoldReserve: 12500 })).status, 404);
   assert.equal((await (await request('accounts/pause', { paused: true })).json()).paused, true);
   const before = logins;
   await app.close();
   await open();
   assert.equal((await api('a', '')).running, false);
-  assert.equal((await api('a', '')).fishingGoldReserve, 12500);
   for (const [route, payload] of [['overview'], ['connect', {}], ['worlds/enter', { confirm: true, worldId: 1 }], ['loop/start', { confirm: true }]]) {
     assert.match((await (await request(route, payload)).json()).error, /账号已暂停/);
   }

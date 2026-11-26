@@ -1,4 +1,6 @@
 import {settleFleetSnapshot} from './fleet-settlement.mjs';
+import {sendRepairAndConfirm} from './fleet-repair-confirmation.mjs';
+import {inDailyWindows} from './daily-time-windows.mjs';
 // 战后补满：只维修现有配置所选的空闲舰队，不要求下一次出征目标或城战时段。
 import {exactAutomationId} from './automation-policy.mjs';
 import {rewardData} from './missing-rewards.mjs';
@@ -9,13 +11,15 @@ const now=c=>Math.floor((Date.now()+(c.serverClockOffsetMs||0))/1000);
 const idle=f=>f?.state===1&&!f.curGridIdx&&!f.treasureLootUid&&!(f.chipWar?.rewardTs>0);
 const keyFor=(world,id,source)=>(source==='cityWar'?'cityWar:':'treasureRepair:')+world+':'+id.replace('远征船','');
 const fleetName=id=>'舰队'+id.replace('远征船','');
-export function maintenancePolicies(settings){
+const repairInWindow=(source,settings,time)=>source!=='treasure'||inDailyWindows(settings.treasure.windows,time);
+export function maintenancePolicies(settings,time){
  const order=dispatchOrder(settings??{}),result=new Map();
- const sources=['cityWar','treasure'].filter(name=>settings?.[name]?.enabled&&settings[name].autoRepair).sort((a,b)=>{
+ const sources=['cityWar','treasure'].filter(name=>settings?.[name]?.enabled&&settings[name].autoRepair&&
+  (time===undefined||repairInWindow(name,settings,time))).sort((a,b)=>{
   const rank=name=>order.indexOf(name==='treasure'&&settings.treasure.follow?'follow':name);return rank(a)-rank(b);
  });
  for(const source of sources){const p=settings[source];for(const id of p.fleetIds??[]){if(result.has(id)||!/^\d+远征船$/.test(id))continue;
-  result.set(id,{source,buildingId:id,label:source==='cityWar'?'城战维修参数':'巨轮维修参数',reserve:p.petrolReserve,maxCost:p.maxRepairCost,dailyLimit:source==='cityWar'?p.dailyPetrolLimit:p.dailyRepairPetrolLimit,counter:source==='cityWar'?'cityWarPetrol':'treasureRepairPetrol',interval:p.checkEverySeconds??15});
+  result.set(id,{source,buildingId:id,label:source==='cityWar'?'城战维修参数':'巨轮维修参数',interval:p.checkEverySeconds??15});
  }}return [...result.values()];
 }
 export const fleetMaintenanceEnabled=settings=>maintenancePolicies(settings).length>0;
@@ -38,17 +42,19 @@ export function watchFleetMaintenance(client){
  client.on?.('close',()=>watcher.clear());watchers.set(client,watcher);return watcher;
 }
 export async function readFleetMaintenance(client,player,settings,ledger){
- const policies=maintenancePolicies(settings),snapshot={checkedAt:now(client),worldId:exactAutomationId(player?.worldId),enabled:policies.length>0,fuel:null,pendingFuel:0,rows:[],reason:'',usage:ledger.snapshot(),keys:ledger.keyRecords()};
+ const checkedAt=now(client),policies=maintenancePolicies(settings,checkedAt),snapshot={checkedAt,worldId:exactAutomationId(player?.worldId),enabled:policies.length>0,fuel:null,pendingFuel:0,rows:[],reason:'',usage:ledger.snapshot(),keys:ledger.keyRecords()};
  if(!policies.length)return snapshot;
  const ownId=exactAutomationId(player?.playerId);if(!snapshot.worldId||!ownId){snapshot.reason='角色或区服未同步';return snapshot;}
  const read=async(name,body={})=>rewardData(await client.request(name+'Request',body,name+'Response',8000));
  let own,bag;try{[own,bag]=await Promise.all([read('MyFleets'),read('AllItem')]);}catch{snapshot.reason='舰队或汽油未同步，暂不维修';return snapshot;}
  if(!Array.isArray(own?.fleets)||!Array.isArray(bag?.items)){snapshot.reason='舰队或库存数据未完整返回';return snapshot;}
  const fuel=bag.items.filter(i=>i.itemId==='汽油');if(fuel.length>1||fuel.some(i=>!valid(i.num))){snapshot.reason='汽油数量未确认';return snapshot;}snapshot.fuel=fuel[0]?.num??0;
- const pending=ledger.pendingCounters();for(const name of ['treasurePetrol','cityWarPetrol','radarPetrol','piratePetrol','worldBossPetrol']){if(!valid(pending[name]??0)){snapshot.reason='待确认汽油记录异常';return snapshot;}snapshot.pendingFuel+=pending[name]??0;}
+ const pending=ledger.pendingCounters();for(const name of ['treasurePetrol','cityWarPetrol','radarPetrol','piratePetrol','worldBossPetrol','siliconPetrol','resourceFieldPetrol']){if(!valid(pending[name]??0)){snapshot.reason='待确认汽油记录异常';return snapshot;}snapshot.pendingFuel+=pending[name]??0;}
  const watch=watchFleetMaintenance(client);watch.seedFleets(own.fleets);watch.seedItems(bag.items);
  for(const policy of policies){
-  const matches=own.fleets.filter(f=>f.buildingId===policy.buildingId),fleet=matches[0],row={id:policy.buildingId,name:fleetName(policy.buildingId),policy,fleet,cost:null,condition:'',state:'waiting'};snapshot.rows.push(row);
+  const matches=own.fleets.filter(f=>f.buildingId===policy.buildingId),fleet=matches[0];
+  if(!matches.length)continue; // 完整舰队快照中不存在：旧配置的未解锁舰队，不制造维修状态或占用。
+  const row={id:policy.buildingId,name:fleetName(policy.buildingId),policy,fleet,cost:null,condition:'',state:'waiting'};snapshot.rows.push(row);
   if(matches.length!==1){row.condition='舰队数据缺失或重复';row.state='unknown';continue;}
   if(fleet.owner&&exactAutomationId(fleet.owner.playerId)!==ownId){row.condition='舰队归属未确认';row.state='unknown';continue;}
   if(!valid(fleet.durability)||!valid(fleet.maxDura)||fleet.maxDura===0||fleet.durability>fleet.maxDura){row.condition='耐久数据未确认';row.state='unknown';continue;}
@@ -73,7 +79,7 @@ function effectiveKeys(snapshot){
 export function planFleetMaintenance(snapshot,settings,client){
  const result={enabled:snapshot.enabled,checkedAt:snapshot.checkedAt,fuel:snapshot.fuel,pendingFuel:snapshot.pendingFuel,reason:snapshot.reason,rows:[],actions:[],minimumFuel:Infinity};
  if(snapshot.reason)return result;
- const keys=effectiveKeys(snapshot),spent={...snapshot.usage.counters};let available=snapshot.fuel-snapshot.pendingFuel;
+ const keys=effectiveKeys(snapshot);let available=snapshot.fuel-snapshot.pendingFuel;
  for(const row of snapshot.rows){
   const {policy,fleet}=row,view={id:row.id,name:row.name,source:policy.label,durability:fleet?.durability??null,maxDura:fleet?.maxDura??null,cost:row.cost,state:row.state,condition:row.condition};result.rows.push(view);
   if(view.condition)continue;
@@ -81,51 +87,61 @@ export function planFleetMaintenance(snapshot,settings,client){
   const reservation=dispatchReservationReason(client,settings,policy.source,row.id,{ignoreOwners:['maintenance']});
   if(reservation){view.condition=reservation;view.state='busy';continue;}
   let reason=record&&!record.confirmed?'前次维修/城战结果待确认':fleetRecordReason(keys,row.id,snapshot.worldId);
-  if(!reason&&![policy.reserve,policy.maxCost,policy.dailyLimit,spent[policy.counter]??0].every(valid))reason='维修预算未确认';
-  if(!reason&&policy.maxCost>0&&row.cost>policy.maxCost)reason='补满需 '+row.cost+' 汽油，超过单次上限';
-  if(!reason&&policy.dailyLimit>0&&(spent[policy.counter]??0)+row.cost>policy.dailyLimit)reason='已达当前来源的每日汽油预算';
-  if(!reason)result.minimumFuel=Math.min(result.minimumFuel,row.cost+policy.reserve+snapshot.pendingFuel);
-  if(!reason&&available-row.cost<policy.reserve)reason='等待汽油：补满需 '+row.cost+'，可用 '+Math.max(0,available-policy.reserve);
+  if(!reason)result.minimumFuel=Math.min(result.minimumFuel,row.cost+snapshot.pendingFuel);
+  if(!reason&&available<row.cost)reason='等待汽油：补满需 '+row.cost+'，可用 '+Math.max(0,available);
   if(reason){view.condition=reason;view.state=/待确认|未确认/.test(reason)?'unknown':'waiting';continue;}
   const step={kind:policy.source==='cityWar'?'cityRepair':'treasureRepair',request:'RepairFleetRequest',body:{buildingId:row.id},buildingId:row.id,source:policy.source,worldId:snapshot.worldId,uniqueKey:key,cost:row.cost,costs:[{id:'汽油',num:row.cost}],beforeDurability:fleet.durability,maxDura:fleet.maxDura,policy,label:row.name+'战后普通维修至满耐久'};
-  result.actions.push(step);view.state='ready';view.condition='汽油满足，准备普通维修';available-=row.cost;spent[policy.counter]=(spent[policy.counter]??0)+row.cost;
+  result.actions.push(step);view.state='ready';view.condition='汽油满足，准备普通维修';available-=row.cost;
  }return result;
 }
-function reconcile(snapshot,ledger){
- if(!snapshot.reason)settleFleetSnapshot(ledger,{worldId:snapshot.worldId,fleets:snapshot.rows.map(r=>r.fleet).filter(Boolean),now:snapshot.checkedAt,kinds:['cityDispatch','cityRepair','treasureRepair']});
+function reconcile(snapshot,ledger,onStep){
+ if(snapshot.reason)return;
+ const before=ledger.keyRecords();
+ const changes=settleFleetSnapshot(ledger,{worldId:snapshot.worldId,fleets:snapshot.rows.map(r=>r.fleet).filter(Boolean),now:snapshot.checkedAt,kinds:['cityDispatch','cityRepair','treasureRepair']});
+ for(const key of new Set(changes.map(c=>c.key))){const record=before[key],d=record?.details;if(!record?.confirmed&&d?.postBattle){
+  const fleet=snapshot.rows.find(r=>r.id===d.buildingId)?.fleet;
+  onStep?.({step:{kind:d.kind,buildingId:d.buildingId,label:fleetName(d.buildingId)+'战后维修复查'},ok:true,status:'confirmed',note:fleet?.durability>=fleet?.maxDura?'后续复查已确认耐久补满':'后续复查已确认普通维修'});
+ }}
 }
-export async function runFleetMaintenance(client,player,{getSettings,ledger,enabled=()=>true,onStep,onView}={}){
+export async function runFleetMaintenance(client,player,{getSettings,ledger,enabled=()=>true,onStep,onView,sleep}={}){
  if(!enabled()||!fleetMaintenanceEnabled(getSettings?.())||active.has(client))return null;
  active.add(client);const failures=refused.get(client)??new Map();refused.set(client,failures);
  try{
-  const initial=await readFleetMaintenance(client,player,getSettings(),ledger);reconcile(initial,ledger);initial.keys=ledger.keyRecords();
+  const initial=await readFleetMaintenance(client,player,getSettings(),ledger);reconcile(initial,ledger,onStep);initial.keys=ledger.keyRecords();
   const plan=planFleetMaintenance(initial,getSettings(),client),watch=watchFleetMaintenance(client);watch.setMinimum(plan.minimumFuel);
-  const selected=new Set(maintenancePolicies(getSettings()).map(p=>p.buildingId));
-  watch.hold(plan.reason?[...selected]:plan.rows.filter(r=>selected.has(r.id)&&!['full','busy'].includes(r.state)).map(r=>r.id));let remaining=initial.fuel;
+  function holdForRepairs(){
+   const selected=new Set(maintenancePolicies(getSettings(),now(client)).map(p=>p.buildingId));
+   watch.hold(plan.reason?[...selected]:plan.rows.filter(r=>selected.has(r.id)&&!['full','busy'].includes(r.state)).map(r=>r.id));
+  }
+  holdForRepairs();let remaining=initial.fuel;
   for(const proposed of plan.actions){
    if(!enabled()||!client.connected)break;
    const settings=getSettings(),fresh=await readFleetMaintenance(client,player,settings,ledger);
    if(fresh.reason){const row=plan.rows.find(r=>r.id===proposed.buildingId);row.condition=fresh.reason;row.state='unknown';continue;}
-   reconcile(fresh,ledger);fresh.keys=ledger.keyRecords();fresh.fuel=Math.min(fresh.fuel,remaining);
+   reconcile(fresh,ledger,onStep);fresh.keys=ledger.keyRecords();fresh.fuel=Math.min(fresh.fuel,remaining);
    const reviewed=planFleetMaintenance(fresh,settings,client),step=reviewed.actions.find(a=>a.uniqueKey===proposed.uniqueKey&&a.cost===proposed.cost&&a.beforeDurability===proposed.beforeDurability);
-   if(!step||settings!==getSettings()||!enabled()||!client.connected)continue;
+   if(!step||settings!==getSettings()||!enabled()||!client.connected||!repairInWindow(step.source,settings,now(client)))continue;
    const signature=JSON.stringify([step.cost,fresh.fuel,step.beforeDurability,step.maxDura,step.policy]),failure=failures.get(step.uniqueKey),view=plan.rows.find(r=>r.id===step.buildingId);
-   if(failure&&failure.until>Date.now()&&failure.signature===signature){view.condition='服务端此前拒绝，等待状态变化后复查';continue;}
+   if(failure&&failure.until>Date.now()&&failure.signature===signature){view.state='error';view.condition='服务端此前拒绝，等待复查：'+failure.reason;continue;}
    const counters=step.source==='cityWar'?{cityWarPetrol:step.cost,cityWarRepairs:1}:{treasurePetrol:step.cost,treasureRepairPetrol:step.cost,treasureRepairs:1};
-   const limits={[step.policy.counter]:step.policy.dailyLimit||undefined};
-   const ticket=ledger.reserve(counters,limits,{}, {uniqueKey:step.uniqueKey,details:{kind:step.kind,buildingId:step.buildingId,beforeDurability:step.beforeDurability,maxDura:step.maxDura,sentAt:fresh.checkedAt,postBattle:true}});
+   const ticket=ledger.reserve(counters,{},{}, {uniqueKey:step.uniqueKey,details:{kind:step.kind,buildingId:step.buildingId,beforeDurability:step.beforeDurability,maxDura:step.maxDura,sentAt:fresh.checkedAt,postBattle:true}});
    if(!enabled()||settings!==getSettings()||!client.connected){ledger.cancel(ticket);break;}
+   if(!repairInWindow(step.source,settings,now(client))){ledger.cancel(ticket);continue;}
    let entry;
    try{
-    await client.sendWatch('RepairFleetRequest',step.body,{window:600});
-    const after=rewardData(await client.request('MyFleetsRequest',{},'MyFleetsResponse',8000));watch.seedFleets(after.fleets);
-    const fleet=after.fleets?.find(f=>f.buildingId===step.buildingId),confirmed=(fleet?.state===4&&fleet.repairing?.endTs>now(client))||valid(fleet?.durability)&&fleet.durability>step.beforeDurability;
+    const owner=exactAutomationId(player.playerId),world=exactAutomationId(player.worldId);
+    const fleet=await sendRepairAndConfirm(client,{...step,sentAt:fresh.checkedAt},{now:()=>now(client),sleep,seed:watch.seedFleets,
+     enabled:()=>enabled()&&exactAutomationId(player.playerId)===owner&&exactAutomationId(player.worldId)===world});
+    const confirmed=!!fleet;
     if(confirmed)ledger.confirm(ticket);
-    entry={step,ok:!!confirmed,status:confirmed?'confirmed':'unknown',note:confirmed?'服务器已确认普通维修，继续监控至满耐久':'维修已发送但结果未确认，保留汽油和舰队锁'};
-   }catch(error){const rejected=error.prompt&&error.request==='RepairFleetRequest';if(rejected){ledger.cancel(ticket);failures.set(step.uniqueKey,{until:Date.now()+300000,signature});}entry={step,ok:false,status:rejected?'rejected':'unknown',error:error.message};}
-   onStep?.(entry);view.state=entry.status==='confirmed'?'repairing':entry.status==='unknown'?'unknown':'waiting';view.condition=entry.note||entry.error;
+    entry={step,ok:confirmed,status:confirmed?'confirmed':'unknown',full:confirmed&&fleet.durability>=fleet.maxDura,note:confirmed?(fleet.durability>=fleet.maxDura?'服务器已确认耐久补满':'服务器已确认普通维修，继续监控至满耐久'):'维修已发送，短时复查仍未确认；继续自动核对，期间不重复扣汽油'};
+    if(confirmed){view.durability=fleet.durability;view.maxDura=fleet.maxDura;}
+   }catch(error){const rejected=error.repairRejected;if(rejected){ledger.cancel(ticket);failures.set(step.uniqueKey,{until:Date.now()+300000,signature,reason:error.message});}entry={step,ok:false,status:rejected?'rejected':'unknown',error:error.message};}
+   onStep?.(entry);view.state=entry.full?'full':entry.status==='confirmed'?'repairing':entry.status==='unknown'?'unknown':'error';view.condition=entry.note||entry.error;
    if(entry.status!=='rejected')remaining-=step.cost;if(entry.status==='unknown')break;
   }
+  if(!enabled()||!client.connected)watch.hold([]);
+  else holdForRepairs();
   onView?.(plan);return plan;
  }finally{active.delete(client);}
 }

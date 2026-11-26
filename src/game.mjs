@@ -24,7 +24,7 @@ export const ENTRY_QUERIES = [
   { name: 'FishEncyclopediaRequest' },
   { name: 'CargoShipsRequest' },
   { name: 'AppointInfoRequest' },
-  { name: 'ChatRecordRequest', body: { channel: 1 } },
+  { name: 'ChatRecordRequest', body: { channel: { type: 1 } } },
   { name: 'GameEffectRequest' },
   { name: 'AllGuildAbstractionRequest' },
   { name: 'MyFleetsRequest' },

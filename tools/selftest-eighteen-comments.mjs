@@ -5,8 +5,9 @@ import {readActivityStatistics,activityRewardState} from '../src/activity-statis
 import {activityRankCatalog,readActivityRanking} from '../src/activity-rankings.mjs';
 import {readWorldOverview} from '../src/world-overview.mjs';
 import {readWorldTarget} from '../src/world-target.mjs';
-import {runtimeProgress} from '../src/runtime-progress.mjs';
+import {runtimeProgress, stepObservation} from '../src/runtime-progress.mjs';
 import {PAGE} from '../src/page.mjs';
+import {manualPage} from '../src/ui/dist/console.mjs';
 let count=0;const test=async(name,fn)=>{await fn();count++;console.log('通过：'+name);};
 const ledger={keyRecords:()=>({}),snapshot:()=>({counters:{}}),pendingCounters:()=>({})};
 await test('实际协议活动统计使用当期游戏名称，周订单按真实档数和战令档位计算',async()=>{
@@ -54,6 +55,11 @@ await test('城战详情读取失败不把未知状态说成没有宣战',async(
  const f=await commentsEighteenFixture();const r=await readWorldTarget(f.client,f.protocol,f.config,f.player,f.settings,ledger,{layer:'cities',key:'city-'+f.targetCity});assert(r.notes.some(n=>n.includes('未确认')));assert(!r.notes.some(n=>n.includes('不是本联盟当前有效宣战目标')));
 });
 await test('进度和条件分列，真实开关限制不被执行成功覆盖',()=>{
+ assert.equal(stepObservation({ok:true, sent:{}}).state,'sent');
+ assert.equal(stepObservation({ok:true, skipped:true}).state,'waiting');
+ assert.equal(stepObservation({ok:false, pending:true, skipped:true}).state,'pending');
+ const failure=runtimeProgress({key:'forge.enabled',enabled:true},{state:'error',text:'需要材料 1/2'}, {}, {running:true,connected:true});
+ assert.equal(failure.progress,'—');assert.equal(failure.condition,'需要材料 1/2');
  const r=runtimeProgress({key:'schedule.pirate',enabled:true,blockedBy:[]},{text:'今日免费扫荡次数已用完（15/15）',state:'waiting'},{counters:{pirateSweeps:11}},{running:true,connected:true});assert.match(r.progress,/15\/15/);
  const blocked=runtimeProgress({key:'forge.enabled',enabled:true,blockedBy:['基地总控']},{text:'已完成',state:'ok'},{counters:{forgeStarts:2}},{running:true,connected:true});assert.match(blocked.condition,/基地总控/);
  const pending=runtimeProgress({key:'forge.enabled',enabled:false,blockedBy:[]},{text:'等待确认2单',state:'pending'},{counters:{}},{running:true,connected:true});assert.match(pending.condition,/已关闭.*等待确认/);
@@ -66,38 +72,23 @@ await test('进度和条件分列，真实开关限制不被执行成功覆盖',
 });
 await test('页面脚本可解析，废弃入口移除且主分支独有入口完整保留',()=>{
  for(const m of PAGE.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g))new vm.Script(m[1]);
- for(const id of ['hunt-view','pirate-tracker'])assert(!PAGE.includes('id="'+id+'"'),id);
- for(const id of ['loot-run','tasks-plan','tasks-run','activities-list','formation-view','activity-stats-table','inventory-query','world-map-fleets'])assert.equal((PAGE.match(new RegExp('id="'+id+'"','g'))??[]).length,1,id);
- assert(PAGE.includes('当前进度'));assert(PAGE.includes('当前条件'));assert(PAGE.includes('width:165px'));assert(PAGE.includes('width:100px'));
+ for(const id of ['hunt-view','pirate-tracker','formation-view'])assert(!PAGE.includes('id="'+id+'"'),id);
+ for(const removed of ['activity-stats-','activity-rank-','refreshActivityStatistics','resetActivityStatistics','refreshActivityRanks','resetActivityRanks'])assert(!PAGE.includes(removed),removed);
+ assert(!/['"]\/api\/activity-ranks(?:\?|['"])/.test(PAGE),'旧活动榜单目录入口已移除');
+ assert(PAGE.includes('/api/activity-ranks/view?key=week-cross'),'军备竞赛仍使用独立的只读榜单入口');
+ for(const id of ['activities-list','overview-task-groups','inventory-query','world-map-fleets'])assert.equal((PAGE.match(new RegExp('id="'+id+'"','g'))??[]).length,1,id);
+ assert(PAGE.includes('<span>功能</span><span>状态</span><span>结果或原因</span>'));
+ for(const id of ['overview-task-search','overview-task-filter','overview-matches'])assert(PAGE.includes('id="'+id+'"'),id);
 });
-await test('恢复的领取按钮绑定实际接口，暂停或断开时不发送请求',async()=>{
- const source=[...PAGE.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(text=>text.includes('function bindGameAction('));
- assert(source,'完整页面应包含实际按钮绑定脚本');
- const nodes=new Map(['loot-run','tasks-plan','tasks-run','loot-hint','tasks-hint'].map(id=>[id,{disabled:false,textContent:''}]));
- const requests=[],logs=[],errors=[];
- const context={current:'a',snapshot:{paused:false},disconnected:new Set(),
-  $:id=>{assert(nodes.has(id),id);return nodes.get(id);},
-  call:async(url,options)=>{requests.push({url,options});return{summary:'领取完成',plan:[{},{}],results:[{ok:true},{ok:false}],text:'逐项结果'};},
-  logReport:(...args)=>logs.push(args),reportError:error=>errors.push(error)};
- const bindStart=source.indexOf('function bindGameAction('),bindEnd=source.indexOf('// ---- 运行记录',bindStart);
- const actionStart=source.indexOf("bindGameAction('loot-run'"),actionEnd=source.indexOf('function orderRefreshLabel(',actionStart);
- assert(bindEnd>bindStart&&actionEnd>actionStart,'应提取页面中实际的绑定函数和恢复按钮处理代码');
- new vm.Script(source.slice(bindStart,bindEnd)+'\n'+source.slice(actionStart,actionEnd)).runInNewContext(context);
- for(const [id,url] of [['loot-run','/api/loot/run'],['tasks-plan','/api/tasks'],['tasks-run','/api/tasks/run']]){
-  assert.equal((source.match(new RegExp("bindGameAction\\('"+id+"'",'g'))??[]).length,1,id+' 只能绑定一次');
-  assert.equal(typeof nodes.get(id).onclick,'function',id+' 应可点击');
-  await nodes.get(id).onclick();assert.equal(requests.at(-1).url,url);
-  if(id!=='tasks-plan'){assert.equal(requests.at(-1).options.method,'POST');assert.equal(JSON.parse(requests.at(-1).options.body).confirm,true);}
-  else assert.equal(requests.at(-1).options,undefined,'检查任务只读取状态');
-  assert.equal(nodes.get(id).disabled,false,'请求结束后恢复按钮');
+await test('建筑一览移除一键领取、任务奖励、海面单轮操作和资源田面板', () => {
+ const manual = manualPage();
+ assert(!manual.includes('一键领取'));
+ assert(!manual.includes('任务奖励'));
+ for (const id of ['loot-run', 'tasks-plan', 'tasks-run', 'loot-hint', 'tasks-hint', 'world-plan', 'world-run', 'world-speedup', 'world-reroll', 'world-hint', 'world-fields']) {
+  assert(!PAGE.includes(id), id + ' 的页面标记与脚本引用应全部移除');
  }
- assert.equal(requests.length,3);assert.equal(errors.length,0);assert.equal(logs.length,2);
- assert.equal(nodes.get('loot-hint').textContent,'领取完成');assert.equal(nodes.get('tasks-hint').textContent,'本轮成功领取 1 项');
- context.snapshot.paused=true;
- for(const id of ['loot-run','tasks-plan','tasks-run'])await nodes.get(id).onclick();
- assert.equal(requests.length,3,'暂停时三个入口均不得发送');
- context.snapshot.paused=false;context.disconnected.add('a');
- for(const id of ['loot-run','tasks-plan','tasks-run'])await nodes.get(id).onclick();
- assert.equal(requests.length,3,'断开时三个入口均不得发送');
+ for (const id of ['world-view', 'world-factories', 'world-orders', 'production-plan-refresh', 'production-plan-result']) {
+  assert.equal((manual.match(new RegExp('id="' + id + '"', 'g')) ?? []).length, 1, id);
+ }
 });
 console.log('十八项批注专项 '+count+'/'+count+' 通过');

@@ -119,11 +119,13 @@ let checked = 0;
     playerLevel: 1, condition: [], consume: [['木材', 2]],
   })) } } };
   const attempts = [];
+  const buildings = [];
   let wood = 6;
   const client = {
     connected: true,
     request: async (name) => {
       if (name === 'MainTaskInfoRequest' || name === 'DailyTaskInfoRequest') throw new Error('fixture timeout');
+      if (name === 'OnWaterRequest') return { building: structuredClone(buildings) };
       return name === 'AllItemRequest' ? { items: [{ itemId: '木材', num: wood }] } : {};
     },
     sendWatch: async (name, body) => {
@@ -131,6 +133,7 @@ let checked = 0;
       attempts.push(body.buildingId);
       if (attempts.length === 1) throw Object.assign(new Error('fixture rejection'), { request: name, prompt: {} });
       wood -= 2;
+      buildings.push({ buildingId: body.buildingId, level: 0, buildStartTime: 1, buildFinishTime: Math.ceil(Date.now() / 1000) + 100 });
     },
   };
   const { history } = await runLoop(client, protocol, { config, player: { level: 1, playerId: 710001, worldId: 9001 }, allowMutate: true });
@@ -166,7 +169,8 @@ let checked = 0;
   assert.deepEqual(calls, []);
   assert.match((await runStages(client, player, config, execute)).reason, /等级 12/);
   assert.deepEqual(calls.splice(0), [41, 42]);
-  assert.deepEqual(delays.splice(0), [5000]);
+  assert.equal(delays.length, 1);
+  assert(delays.splice(0).every(ms => ms > 0 && ms <= 5000));
   const longRun = await runStages({ request: async (_, { stage }) => ({
     initialData: { mainlineStage: stage }, stats: { isLeftWin: stage <= 105 },
   }) }, { mainlineStage: 1, level: 1 }, { tables: { StageCfg: { data:
@@ -177,6 +181,8 @@ let checked = 0;
   loseAt = 41;
   assert.match((await runStages(client, player, config, { ...execute, maxFailures: 1 })).reason, /战败/);
   assert.deepEqual(calls.splice(0), [41]);
+  assert.equal(delays.length, 1, '同一连接新任务也遵守挑战间隔');
+  assert(delays.splice(0).every(ms => ms > 0 && ms <= 5000));
   const outcomes = [false, false, true, false, false, false];
   const retried = { request: async (name, { stage }) => {
     calls.push(stage);
@@ -188,7 +194,8 @@ let checked = 0;
   assert.equal(stopped.wins, 1);
   assert.deepEqual(calls.splice(0), [41, 41, 41, 42, 42, 42]);
   assert.deepEqual(battles.map((entry) => entry.failures), [1, 2, 0, 1, 2, 3]);
-  assert.deepEqual(delays.splice(0), Array(5).fill(5000));
+  assert.equal(delays.length, 5);
+  assert(delays.splice(0).every(ms => ms > 0 && ms <= 5000));
   for (const response of [{}, { initialData: { mainlineStage: 40 }, stats: { isLeftWin: true } }]) {
     await assert.rejects(runStages({ request: async () => response }, player, config, execute), /战报/);
   }
@@ -218,6 +225,7 @@ let checked = 0;
   assert.equal(player.mainlineStage, 42);
   assert.equal(task.view().wins, 1);
   assert(!task.view().running);
+  await new Promise(resolve => setTimeout(resolve, 5050));
   task.start({}, open);
   await flush();
   finish({ initialData: { mainlineStage: 42 }, stats: { isLeftWin: false } });
@@ -353,13 +361,14 @@ roundTrip(Buffer.from('RequestResponse'.repeat(200)), 'text');
   const { GameClient, toNumber, nextSeqNo, isSeqNoInRange, MAX_SEQ } = await import('./client.mjs');
   const client = new GameClient({ protocol });
   const sent = 1791350000123;
+  client.sendNoSeq = () => true;
   const high = Math.floor(sent / 4294967296);
   const low = sent - high * 4294967296;
 
   assert.equal(toNumber({ low, high, unsigned: false }), sent, 'toNumber: long form');
   assert.equal(toNumber(sent), sent, 'toNumber: plain number');
 
-  client.lastPingTimestamp = sent;
+  client.sendPing(sent);
   assert.equal(
     client.tryHandlePong({ clientTimestamp: { low, high, unsigned: false }, serverTimestamp: { low, high, unsigned: false } }),
     true,
@@ -368,7 +377,7 @@ roundTrip(Buffer.from('RequestResponse'.repeat(200)), 'text');
   assert.equal(client.lastPingTimestamp, 0, 'pong clears the outstanding ping');
   assert.ok(Number.isFinite(client.latencyMs) && client.latencyMs >= 0, 'pong yields a latency sample');
 
-  client.lastPingTimestamp = sent;
+  client.sendPing(sent);
   assert.equal(client.tryHandlePong({ clientTimestamp: sent + 1 }), false, 'mismatched echo is ignored');
   assert.equal(client.lastPingTimestamp, sent, 'mismatched echo leaves the ping outstanding');
   client.lastPingTimestamp = 0;
@@ -517,10 +526,12 @@ roundTrip(Buffer.from('RequestResponse'.repeat(200)), 'text');
 {
   const vm = await import('node:vm');
   const { PAGE } = await import('./page.mjs');
-  const start = PAGE.indexOf('<script>') + '<script>'.length;
-  const end = PAGE.lastIndexOf('</script>');
-  assert.ok(start > 0 && end > start, 'console page has an inline script');
-  new vm.Script(PAGE.slice(start, end), { filename: 'page-inline.js' });
+  const scripts = [...PAGE.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)]
+    .filter(([, attributes]) => !/\b(?:src|type)\s*=/.test(attributes));
+  assert.ok(scripts.length > 0, 'console page has an inline script');
+  for (const [index, [, , source]] of scripts.entries()) {
+    new vm.Script(source, { filename: `page-inline-${index}.js` });
+  }
   checked += 1;
 }
 
@@ -629,7 +640,7 @@ roundTrip(Buffer.from('RequestResponse'.repeat(200)), 'text');
     async request(name) {
       calls.push(name);
       if (name === 'DailyTaskInfoRequest') throw new Error('timeout waiting for DailyTaskInfoResponse (sent DailyTaskInfoRequest)');
-      if (name === 'EmailBoxRequest') return { email: [{ got: false }] };
+      if (name === 'EmailBoxRequest') return { total: 1, email: [{ emailId: '1', attachment: {}, status: calls.includes('QuickGotReadEmailRequest') ? 1 : 2, got: calls.includes('QuickGotReadEmailRequest') }] };
       if (name === 'AfkInfoRequest') return { afkInfo: { afkFinishTime: 1 } };
       if (name === 'DailyGiftPackRequest') return { drawnPack: ['赠礼'] };
       return {};
@@ -799,7 +810,8 @@ roundTrip(Buffer.from('RequestResponse'.repeat(200)), 'text');
   assert.equal(only.state.settled, 'reject', 'without a watcher the oldest pending entry takes the prompt');
   assert.deepEqual(client.pending, [newer.entry]);
   for (const names of [['GuildCityInfoRequest', 'HeroStarUpRequest'], ['HeroStarUpRequest', 'GuildAidListRequest'],
-    ['HeroStarUpRequest', 'GuildInfoRequest'], ['HeroStarUpRequest', 'GotGuildWelfarePackRequest']]) {
+    ['HeroStarUpRequest', 'GuildInfoRequest'], ['HeroStarUpRequest', 'GotGuildWelfarePackRequest'],
+    ['HeroStarUpRequest', 'SeasonChestInfoRequest'], ['HeroStarUpRequest', 'SeasonChestOpenRequest']]) {
     client.pending.length = 0;
     const entries = names.map((name, index) => fake(name, index));
     client.pending.push(...entries.map(({ entry }) => entry));
@@ -904,7 +916,7 @@ roundTrip(Buffer.from('RequestResponse'.repeat(200)), 'text');
   assert.equal(jobsForBuild(true).filter(job => job.label.includes('建造缺')).length, 2, '备料扣除库存和在产');
   assert.equal(jobsForBuild(false)[0].body.productId, '木板', '关闭备料后恢复按库存排产');
   construction.weekOrder = new Map([['木板', 1]]);
-  assert.equal(jobsForBuild(true)[0].body.productId, '木板', '周订单优先于建材');
+  assert.equal(jobsForBuild(true)[0].body.productId, '木板', '商人订单优先于建材');
   // reserve all 50 items for the weekly order: only a VIP stock bonus leaves
   // room to make more for the resident, without submitting either order.
   const capacityConfig = { tables: { ...config.tables,
@@ -933,7 +945,7 @@ roundTrip(Buffer.from('RequestResponse'.repeat(200)), 'text');
     { ...config.tables.BuildingProduceCfg.data[0], itemId: '纸', produceTime: 600 },
   ] } } };
   const balanced = planWorld(balancing, { config: recipes }).actions.filter(a => a.kind === 'startProduce');
-  assert.deepEqual(balanced.map(a => a.body.productId), ['纸', '纸', '纸', '布匹', '纸', '布匹']);
+  assert.deepEqual(balanced.map(a => a.body.productId), Array(6).fill('布匹'), '备货先按耗时升序，达到水位后再安排较慢产品');
   weekly.orders = [];
   weekly.weekOrder = new Map([['布匹', 4]]);
   weekly.stock.set('布匹', 1);
@@ -942,8 +954,8 @@ roundTrip(Buffer.from('RequestResponse'.repeat(200)), 'text');
   for (const buildingId of ['2材料厂', '3材料厂']) weekly.factories.push({ ...firstFactory, buildingId, factory: {} });
   const weeklyPlan = planWorld(weekly, { config });
   const weeklyJobs = weeklyPlan.actions.filter(action => action.kind === 'startProduce');
-  assert.equal(weeklyJobs.filter(a => a.label.includes('周订单缺')).length, 1, '库存、队列、待收成品、本轮新排产合计满足周订单后停止补货');
-  assert.match(weeklyJobs[0].label, /周订单缺 1/);
+  assert.equal(weeklyJobs.filter(a => a.label.includes('商人订单缺')).length, 1, '库存、队列、待收成品、本轮新排产合计满足商人订单后停止补货');
+  assert.match(weeklyJobs[0].label, /商人订单缺 1/);
   assert.equal(weeklyJobs[0].body.productId, '布匹');
   assert.ok(!weeklyPlan.actions.some(action => action.request.includes('WeekOrder')));
   const cargo = surveyFor(60);
@@ -957,7 +969,7 @@ roundTrip(Buffer.from('RequestResponse'.repeat(200)), 'text');
   const cargoJobs = () => planWorld(cargo, { config }).actions.filter(a => a.kind === 'startProduce');
   assert.deepEqual(cargoJobs().flatMap(a => a.label.match(/贸易港缺 \d+/) ?? []), ['贸易港缺 1']);
   cargo.stock.set('布匹', 3);
-  assert.equal(cargoJobs().filter(a => a.label.includes('贸易港缺')).length, 0, '周订单库存另计，货轮缺口已由现货、待收、在产覆盖');
+  assert.equal(cargoJobs().filter(a => a.label.includes('贸易港缺')).length, 0, '商人订单库存另计，货轮缺口已由现货、待收、在产覆盖');
   const factorySurvey = surveyFor(50);
   factorySurvey.orders = [];
   factorySurvey.weekOrder = new Map([['布匹', 1]]);
@@ -969,13 +981,41 @@ roundTrip(Buffer.from('RequestResponse'.repeat(200)), 'text');
       buildingId, playerLevel: 1, consume: [['木材', 50]], condition: [],
     })) },
   } };
-  const planFactory = () => planWorld(factorySurvey, { config: factoryConfig, enabled: k => ['build', 'weekFactory'].includes(k) });
+  const planFactory = (settings = null) => planWorld(factorySurvey, { config: factoryConfig, settings,
+    enabled: k => ['build', 'upgrade'].includes(k) });
   factorySurvey.buildings.push({ buildingId: '1民居', type: '民居', level: 0, product: [] });
-  assert.deepEqual(planFactory().actions.map(a => a.kind), ['weekFactory'], '周订单升级优先预留建材，即使余料升级关闭');
+  assert.deepEqual(planFactory().actions.map(a => a.kind), ['upgrade'], '商人配方所需工厂使用普通升级动作并优先预留建材');
+  const { defaultSettings } = await import('./automation-settings.mjs');
+  const factorySettings = defaultSettings();
+  factorySettings.loop.world = true;
+  Object.assign(factorySettings.building, { enabled: true, build: true, upgrade: true });
+  Object.assign(factorySettings.factory, { enabled: true, produce: true, demandFirst: true });
+  factorySettings.weekOrder.enabled = true;
+  assert.deepEqual(planFactory(factorySettings).actions.map(a => a.kind), ['upgrade']);
+  for (const change of [
+    s => { s.building.upgrade = false; },
+    s => { s.weekOrder.enabled = false; },
+    s => { s.factory.demandPriority = s.factory.demandPriority.filter(source => source !== 'merchant'); },
+    s => { s.factory.demandFirst = false; },
+    s => { s.factory.produce = false; },
+    s => { s.factory.enabled = false; },
+  ]) {
+    const settings = structuredClone(factorySettings);
+    change(settings);
+    assert.deepEqual(planFactory(settings).actions.map(a => a.kind), ['build'], '商人优先级遵守普通升级与需求生产配置');
+  }
+  const buildingOff = structuredClone(factorySettings); buildingOff.building.enabled = false;
+  assert.deepEqual(planFactory(buildingOff).actions, [], '建筑总开关关闭时商人需求不触发施工');
+  const limited = structuredClone(factorySettings); limited.building.maxUpgrades = 0;
+  assert(!planFactory(limited).actions.some(action => action.kind === 'upgrade'), '商人配方升级遵守每轮升级上限');
   factorySurvey.factories[0].level = 2;
-  assert.ok(!planFactory().actions.some(a => a.kind === 'weekFactory'), '达到配方等级后停止定向升级');
+  assert.ok(!planFactory().actions.some(a => a.label.includes('商人订单需要')), '达到配方等级后停止定向升级');
   factorySurvey.factories[0].level = 0;
-  assert.deepEqual(planFactory().actions.map(a => a.body.buildingId), ['1材料厂'], '材料只够建一座时优先周订单工厂');
+  assert.deepEqual(planFactory().actions.map(a => a.body.buildingId), ['1材料厂'], '材料只够建一座时优先商人订单工厂');
+  const buildOnly = structuredClone(factorySettings); buildOnly.building.upgrade = false;
+  assert.deepEqual(planFactory(buildOnly).actions.map(a => [a.kind, a.body.buildingId]), [['build', '1材料厂']], '首建工厂由自动建造独立控制');
+  buildOnly.building.build = false;
+  assert.deepEqual(planFactory(buildOnly).actions, [], '关闭建造与升级后不会为商人施工');
   const tight = planWorld(surveyFor(52), { config });
   const produce = tight.actions.find((a) => a.kind === 'startProduce');
   assert.equal(produce.body.productId, '布匹', 'the order gap decides what gets produced');
@@ -1160,7 +1200,14 @@ roundTrip(Buffer.from('RequestResponse'.repeat(200)), 'text');
   ]);
   const sent = [];
   const client = {
-    request: async (name) => { sent.push({ via: 'request', name }); return {}; },
+    request: async (name) => {
+      sent.push({ via: 'request', name });
+      if (name === 'EmailBoxRequest') {
+        const got = sent.some(row => row.name === 'QuickGotReadEmailRequest');
+        return { total: 1, email: [{ emailId: '1', attachment: {}, status: got ? 1 : 2, got }] };
+      }
+      return {};
+    },
     sendWatch: async (name) => { sent.push({ via: 'watch', name }); },
   };
   for (const [id, action] of Object.entries(ACTIONS)) {
@@ -1174,8 +1221,10 @@ roundTrip(Buffer.from('RequestResponse'.repeat(200)), 'text');
     if (!action.mutate) continue;
     sent.length = 0;
     await runAction(client, protocol, id, { buildingId: 'x', productId: 'y', taskId: 1, index: 1, gridIdx: 1, useNum: 1, level: 1, isOn: true, id: 1 }, { allowMutate: true });
-    assert.equal(sent.length, 1, `${id} sends exactly one message`);
-    assert.equal(sent[0].via, action.response ? 'request' : 'watch', `${id} must go through ${action.response ? 'request' : 'watch'}`);
+    const writes = sent.filter(row => row.name === action.request);
+    assert.equal(writes.length, 1, `${id} sends exactly one action message`);
+    assert.equal(writes[0].via, action.response ? 'request' : 'watch', `${id} must go through ${action.response ? 'request' : 'watch'}`);
+    assert.equal(sent.length, id === 'emailQuickGet' ? 3 : 1, `${id} only adds required confirmation reads`);
   }
   checked += 1;
 }

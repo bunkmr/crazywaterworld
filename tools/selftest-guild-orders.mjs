@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readGuildOrderView, serviceGuildOrders } from '../src/guild-orders.mjs';
+import { beginOrderMaterialSpend, cancelOrderMaterialSpend, pendingOrderMaterialSpends } from '../src/order-reservations.mjs';
 
 const stamp = Math.floor(Date.now() / 1000);
 const config = { tables: {
@@ -50,7 +51,99 @@ function fixture() {
   };
 }
 
+function quotaFixture(data, { season = 2, level = 25, done = 0 } = {}) {
+  const f = fixture();
+  f.player.worldId = season * 1e6 + 1;
+  f.player.level = level;
+  f.bodies.CounterInfoRequest.counters = [{ type: 'DAILY_FINISH_GUILD_ORDER', num: done }];
+  const quotaConfig = { ...config, tables: { ...config.tables, GuildOrderNumCfg: { data } } };
+  return { ...f,
+    read: () => readGuildOrderView(f.client, protocol, quotaConfig, f.options),
+    run: () => serviceGuildOrders(f.client, protocol, quotaConfig, f.options),
+  };
+}
+
+async function assertQuotaBlocked(data, message, options) {
+  const f = quotaFixture(data, options);
+  await assert.rejects(f.read, /次数配置/, message);
+  assert.match((await f.run()).error, /次数配置/, message);
+  assert.equal(f.calls.length, 0, message + ': invalid quota must stop before any request');
+  assert.equal(f.writes().length, 0, message + ': invalid quota must not consume materials');
+}
+
+async function testOrderQuotas() {
+  // A malformed restricted tier must not disappear and expose the unlimited tier.
+  for (const playerLevel of ['20', 20.5, undefined, null, 0, -1, Number.MAX_SAFE_INTEGER + 1]) {
+    await assertQuotaBlocked([
+      { season: 2, playerLevel: 1, maxNum: -1 },
+      { season: 2, playerLevel, maxNum: 10 },
+    ], 'invalid playerLevel ' + String(playerLevel), { done: 30 });
+  }
+  for (const season of ['2', 2.5, undefined, null, 0, -1, Number.MAX_SAFE_INTEGER + 1]) {
+    await assertQuotaBlocked([
+      { season: 1, playerLevel: 1, maxNum: -1 },
+      { season, playerLevel: 1, maxNum: 10 },
+    ], 'invalid season ' + String(season), { done: 30 });
+  }
+  for (const maxNum of ['10', 10.5, undefined, null, -2, Number.MAX_SAFE_INTEGER + 1]) {
+    await assertQuotaBlocked([
+      { season: 2, playerLevel: 1, maxNum: -1 },
+      { season: 2, playerLevel: 20, maxNum },
+    ], 'invalid maxNum ' + String(maxNum), { done: 30 });
+  }
+  await assertQuotaBlocked([
+    { season: 2, playerLevel: 1, maxNum: -1 },
+    { season: 2, playerLevel: 20, maxNum: 10 },
+    { season: 2, playerLevel: 20, maxNum: -1 },
+  ], 'duplicate selected level');
+  await assertQuotaBlocked([
+    { season: 2, playerLevel: 1, maxNum: -1 },
+    { season: 2, playerLevel: 35, maxNum: '30' },
+  ], 'selected season must be valid even above the player level');
+  await assertQuotaBlocked([], 'empty quota table');
+  await assertQuotaBlocked([{ season: 3, playerLevel: 1, maxNum: -1 }], 'future season only');
+  await assertQuotaBlocked([
+    { season: 1, playerLevel: 1, maxNum: -1 },
+    { season: 2, playerLevel: 35, maxNum: 30 },
+  ], 'existing current season cannot fall back across its level gate');
+
+  const latest = quotaFixture([
+    { season: 11, playerLevel: 1, maxNum: -1 },
+    { season: 2, playerLevel: 1, maxNum: -1 },
+    { season: 9, playerLevel: 1, maxNum: 10 },
+    { season: 5, playerLevel: 1, maxNum: 50 },
+  ], { season: 10, done: 10 });
+  assert.equal((await latest.read()).maxNum, 10, 'use the highest older season regardless of row order');
+  assert.match((await latest.run()).reason, /本赛季上限 10/);
+  assert.equal(latest.writes().length, 0, 'neither a future nor a lower season may lift the selected limit');
+
+  const tiers = [
+    { season: 2, playerLevel: 65, maxNum: -1 },
+    { season: 2, playerLevel: 35, maxNum: 30 },
+    { season: 2, playerLevel: 1, maxNum: 10 },
+    { season: 2, playerLevel: 50, maxNum: 50 },
+  ];
+  for (const [level, maxNum] of [[34, 10], [35, 30], [49, 30], [50, 50], [64, 50], [65, -1]]) {
+    const available = quotaFixture(tiers, { season: 10, level, done: maxNum === -1 ? 1000 : maxNum - 1 });
+    assert.equal((await available.read()).maxNum, maxNum, 'quota at player level ' + level);
+    assert.equal((await available.run()).ok, true, 'last allowed order at player level ' + level);
+    assert.equal(available.writes().length, 1);
+    assert.equal(available.bodies.AllItemRequest.items[0].num, 25, 'one permitted order consumes its materials');
+    if (maxNum !== -1) {
+      const exhausted = quotaFixture(tiers, { season: 10, level, done: maxNum });
+      assert.match((await exhausted.run()).reason, /本赛季上限/);
+      assert.equal(exhausted.writes().length, 0, 'quota reached at player level ' + level);
+      assert.equal(exhausted.bodies.AllItemRequest.items[0].num, 30);
+    }
+  }
+  const zero = quotaFixture([{ season: 2, playerLevel: 1, maxNum: 0 }]);
+  assert.equal((await zero.read()).maxNum, 0);
+  assert.match((await zero.run()).reason, /本赛季上限 0/);
+  assert.equal(zero.writes().length, 0, 'zero quota is a valid prohibition, not unlimited');
+}
+
 export async function testGuildOrders() {
+  await testOrderQuotas();
   const off = fixture();
   assert((await serviceGuildOrders(off.client, protocol, config, { player: off.player })).skipped);
   assert.equal(off.calls.length, 0, 'automatic order submission requires an explicit enabled function');
@@ -79,6 +172,46 @@ export async function testGuildOrders() {
   assert.match((await f.run()).reason, /重新核对/);
   assert.equal((await f.run()).ok, true);
   assert.equal(f.writes().length, 2);
+
+  const future = fixture();
+  future.player.worldId = 2010000402; // S10 server: the config pack has no rows for this season, so the client falls back to the highest older one
+  const futureView = await readGuildOrderView(future.client, protocol, config, future.options);
+  assert.equal(futureView.season, 10);
+  assert.equal(futureView.maxNum, 10, 'a season missing from the config falls back to the highest older season instead of erroring or going unlimited');
+  assert.equal((await future.run()).ok, true);
+
+  const production = fixture();
+  production.hook(name=>{if(name==='FinishGuildOrderRequest'){
+    production.bodies.AllItemRequest.items[0].num+=10;
+    production.bodies.CounterInfoRequest={counters:[{type:'DAILY_FINISH_GUILD_ORDER',num:production.writes().length}]};
+  }});
+  assert.equal((await production.run()).ok,true);
+  assert.equal(production.bodies.AllItemRequest.items[0].num,35);
+  assert.equal(pendingOrderMaterialSpends(production.player).length,0,'明确奖励后的完整库存允许补产抵消扣款');
+  assert.match((await production.run()).reason,/重新核对/);
+  assert.equal((await production.run()).ok,true);
+  assert.equal(production.writes().length,2);
+
+  const lostAccepted=fixture();
+  lostAccepted.hook(name=>{if(name==='FinishGuildOrderRequest'){
+    lostAccepted.bodies.AllItemRequest.items[0].num+=5;
+    lostAccepted.bodies.CounterInfoRequest={counters:[{type:'DAILY_FINISH_GUILD_ORDER',num:1}]};
+    lostAccepted.bodies.FinishGuildOrderRequest=new Error('accepted reply lost');
+  }});
+  assert.match((await lostAccepted.run()).error,/结果未确认/);
+  assert.equal(pendingOrderMaterialSpends(lostAccepted.player).length,1);
+  assert.match((await serviceGuildOrders({...lostAccepted.client},protocol,config,lostAccepted.options)).reason,/重新核对/);
+  assert.equal(pendingOrderMaterialSpends(lostAccepted.player).length,0,'跨连接按完成计数和新库存核销未知扣款');
+  assert.equal(lostAccepted.writes().length,1);
+
+  const incomplete=fixture();
+  incomplete.hook(name=>{if(name==='AllItemRequest'&&incomplete.writes().length)incomplete.bodies.AllItemRequest={};});
+  assert.equal((await incomplete.run()).ok,true);
+  assert.equal(pendingOrderMaterialSpends(incomplete.player).length,1,'业务回执不能替代完整库存');
+  const unrelated=beginOrderMaterialSpend(incomplete.player,[{id:'wood',have:20,need:1}],'无关材料',{operation:{}});cancelOrderMaterialSpend(unrelated);
+  assert.equal(pendingOrderMaterialSpends(incomplete.player).length,1,'无关材料不释放或占用旧小麦票据');
+  incomplete.hook(()=>{});incomplete.bodies.AllItemRequest={items:[{itemId:'WHEAT',num:50}]};
+  await incomplete.run();assert.equal(pendingOrderMaterialSpends(incomplete.player).length,0);
 
   const held = fixture();
   held.bodies.WeekInfoRequest.activityTime = [{ type: 5, period: 1, startTime: stamp - 100, endTime: stamp + 86400 }];
@@ -127,9 +260,13 @@ export async function testGuildOrders() {
   const high = fixture(); high.player.level = 25;
   high.bodies.CounterInfoRequest.counters = [{ type: 'DAILY_FINISH_GUILD_ORDER', num: 20 }];
   assert.equal((await high.run()).ok, true);
-  const unknownSeason = fixture(); unknownSeason.player.worldId = 9000001;
-  assert.match((await unknownSeason.run()).error, /次数配置/);
-  assert.equal(unknownSeason.writes().length, 0);
+  const futureSeason = fixture(); futureSeason.player.worldId = 9000001; // S9: no rows for this season in the config pack
+  assert.equal((await futureSeason.run()).ok, true, 'falls back to the highest season not above the current one, matching the client');
+  assert.equal(futureSeason.writes().length, 1);
+  const noQuota = fixture(); noQuota.player.worldId = 9000001;
+  assert.match((await serviceGuildOrders(noQuota.client, protocol,
+    { ...config, tables: { ...config.tables, GuildOrderNumCfg: { data: [] } } }, noQuota.options)).error, /次数配置/);
+  assert.equal(noQuota.writes().length, 0);
 
   for (const name of ['GuildInfoRequest', 'GuildCityInfoRequest', 'CounterInfoRequest', 'AllItemRequest', 'WeekInfoRequest', 'CargoShipsRequest', 'OnWaterRequest']) {
     const broken = fixture(); broken.bodies[name] = {};
@@ -167,6 +304,10 @@ export async function testGuildOrders() {
   rejected.bodies.FinishGuildOrderRequest = { reward: { asset: [{ id: 'MERIT', type: 0, num: 225 }] } };
   assert.equal((await rejected.run()).ok, true);
   assert.equal(rejected.writes().length, 2, 'explicit rejection can retry after fresh reads');
+  const unsent=fixture();unsent.bodies.FinishGuildOrderRequest=Object.assign(new Error('socket closed before send'),{notSent:true});
+  assert.match((await unsent.run()).error,/未发送/);assert.equal(pendingOrderMaterialSpends(unsent.player).length,0);
+  unsent.bodies.FinishGuildOrderRequest={reward:{asset:[{id:'MERIT',type:0,num:225}]}};
+  assert.equal((await unsent.run()).ok,true);assert.equal(unsent.writes().length,2,'明确未发送释放共享材料及私有订单防重，允许重新核对后发送');
   const timeout = fixture(); timeout.bodies.FinishGuildOrderRequest = new Error('timeout');
   assert.match((await timeout.run()).error, /结果未确认/);
   assert.match((await timeout.run()).reason, /尚未确认/);
@@ -174,6 +315,10 @@ export async function testGuildOrders() {
   const reconnected = { ...timeout.client };
   assert.match((await serviceGuildOrders(reconnected, protocol, config, timeout.options)).reason, /尚未确认/);
   assert.equal(timeout.writes().length, 1, 'unknown outcome guard survives connection replacement');
+  timeout.client.serverClockOffsetMs=86400000;
+  await timeout.run();
+  assert.equal(pendingOrderMaterialSpends(timeout.player).length,1,'跨日或库存变化本身不能证明未知订单成功');
+  assert.equal(timeout.writes().length,1);
   const empty = fixture(); empty.bodies.FinishGuildOrderRequest = {};
   assert.match((await empty.run()).error, /未返回明确/);
   assert((await empty.run()).skipped);

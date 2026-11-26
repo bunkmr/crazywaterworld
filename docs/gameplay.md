@@ -178,6 +178,27 @@ ChurnInfo            UltraOpen            BlackList
 
 `ChurnInfoRequest` 含 `task`、`gotTaskId`、`gotPaidGift`、`paidPack`、`type`，是流失召回与付费礼包的运营投放。
 
+#### 竞技场与跨服积分赛
+
+以下字段和操作依据本机微信客户端 v76。两个玩法各用一种挑战券。
+
+| 玩法 | 服务端可读数据 | 挂机配置如何使用 |
+|---|---|---|
+| 竞技场 | `ArenaInfoResponse` 的 `myself`、`top3`、`challenges` 含玩家 ID、排名和战力，还可读编队、今日挑战次数及下次回券时间 | 挑战高排名和扫荡低排名各有开关与每日次数。挑战可从排在本人之前的可选对手中选战力最低或排名最高者。每场消耗 1 张竞技场券（资源 5），发起前重读名单和余额。 |
+| 跨服积分赛 | `LeagueInfoResponse` 提供本人积分和排名、当前及预测段位、结算时间、各队阵容、累计可收集数量。`LeagueRefreshRivalRequest{isRefresh:false}` 读取当前匹配对手的 ID、积分和战力 | 按当期段位的队伍数检查已有编队。在客户端开放时段内按分队战力选人和排阵，消耗 1 张积分赛券（资源 6），达到本页的每日战斗次数后停止。 |
+| 积分赛奖励 | `LeagueBattlePassInfoResponse` 提供战令积分、已领档位和付费战令激活标记 | 累计收集与战令领奖各有开关。战令按当前分组段位的 `LeaguePassCfg` 匹配已达标档位。 |
+
+新配置的竞技场挑战和扫荡默认关闭，各自的每日次数预设为 3。积分赛的每日次数预设为 1。次数填 0 可暂停该玩法的自动战斗，剩余券可留到次日。两个页签分别控制本玩法的每日任务领奖，领取时需开启「每日任务与奖励」总开关。升级旧配置时，每日任务领奖沿用之前的选择，原先设过正数留券量的玩法从 0 场开始。
+
+两个页签可分别设置「对手战力上限（相对己方）」，范围为 0–1000 的整数。0 表示不限。竞技场按 `myself.power` 计算，积分赛按 `mine.power` 计算。例如己方战力 10 万、上限 70% 时，候选人可包含恰好 7 万战力的对手。挂机先筛选符合上限的对手。启用上限后，己方战力未同步时等待下一轮。竞技场的战力筛选仅用于高排名挑战。开启「超出上限时挑战战力最低的对手」后，如所有可挑战的高排名对手都超出上限，挂机会挑战其中战力最低的一位，计入每日挑战次数。此项默认关闭。
+
+- 在「挂机配置 → 日常 → 竞技场」分别开启挑战或扫荡。两项都可执行时先挑战，挑战次数用完或没有合适的高排名对手时，使用扫荡次数扫荡排在本人之后的对手。每次使用 1 张券，按角色和游戏日记录，重启后接着计数。服务器只提供总场数，当日无法区分类型的场次每场抵扣一次剩余总次数。挑战券随时间恢复，当前配置的自然恢复上限为 10 张。券用完时等待回券继续，设定场次完成后结束当天竞技场。旧配置开启过兜底扫荡时，将原每日总次数平分，奇数多出的一次留给挑战。V76 的 `ArenaSweepRequest` 编码为空，执行后通过今日挑战次数增加确认结果。
+- 积分赛自动比较战力上限内的对手和队序。两队段优先两胜，其次争平。克拉肯与利维坦段比较六种队序，优先三胜，其次两胜。当前名单没有预计能赢的对局时，每场最多免费刷新一次。重新比对后仍无可争取的胜局或平局就留券。客户端回包的 `refreshTimes` 为 0 或 1 时显示免费刷新。
+- 相同预计胜场下优先少换位。战力相等不计作优势，实际比分和积分以战报为准。
+- 配置预览只读。挂机临场换位后恢复原防守顺序，断线后回读核对。玩家后来调整过阵容时保留新阵容。
+
+当前配置表中，跨服积分赛在角色 25 级开放。挑战时段按游戏服务器时间为北京时间 06:00 至 23:59:30。挂机沿用已有编队和已有券，读取当前名单不购买次数或付费换一批。战斗回包带双方身份及战后积分。工具按账号、角色和游戏重置时间记录已提交的场次。任务进度到顶后，还会核对当天的进攻战报与本机已确认场次；防守战报不消耗挑战次数。
+
 ### 3.7 世界地图：资源田、舰队、货船、海盗、世界 Boss
 
 - 协议：`MyResFieldsRequest`、`MyFleetsRequest`、`CargoShipsRequest`、`AllPirateRequest`、`PirateKillRecordRequest`、`WorldBossInfoRequest`、`LimitedBossOpenRequest`、`RadarInfoRequest`。
@@ -224,7 +245,7 @@ ChurnInfo            UltraOpen            BlackList
 ```
 AfkInfoRequest              -> AfkInfoResponse { afkInfo{level, afkStartTime, afkFinishTime, rewardedLevel}, clickGoldInfo }
 DrawAfkRewardRequest        -> DrawAfkRewardResponse { reward, afkStartTime, afkFinishTime }   领取本段收益并重置时间段
-UpgradeAfkLevelRequest{level}  ->  提升挂机等级，消耗 OfflineCfg 里该等级声明的物品
+UpgradeAfkLevelRequest{level}  ->  level 为本次提升的级数。按客户端按钮规则依次检查 1、5、10 级档位，主线能解锁目标等级且定位芯片足够时，发送最大可用档位。消耗为中间各级 OfflineCfg.consume 之和。
 DrawAfkLevelRewardRequest{level}  ->  领取等级奖励，level 取自 OfflineLvRewardCfg
 ```
 
@@ -261,11 +282,13 @@ PirateSweepRequest          TrialRaidBuySweepRequest
 DrawDailyRewardRequest{index}        领取每日活跃宝箱，无响应类型
 DrawDailyTaskRewardRequest{id}       领取每日任务奖励
 GotAchievementRewardRequest{id}      领取成就奖励，无响应类型
-QuickGotReadEmailRequest{all}        一键领取已读邮件附件，无响应类型
+QuickGotReadEmailRequest{all}        一键处理未读邮件与附件，无专属响应类型
 MonthCardDailyRewardRequest          领取月卡每日奖励，无响应类型
 ```
 
 ### 4.5 采集侧与发放侧的对应关系
+
+邮件入口先按 `EmailBoxResponse.total` 遍历所有分页，处理未读邮件及未领取附件；发送一键领取后再次完整读取邮箱，按精确 `emailId` 核对已读/已领状态。分页不完整时不提交，领取结果未确认时不报告成功，也不在同一轮重发。
 
 采集用 `AfkInfoRequest` / `OnWaterRequest` / `DailyTaskInfoRequest` 判断"有没有可领的"，发放用 4.1 到 4.4 的请求执行。判定与执行完全解耦，这正是挂机客户端需要的形状：轮询采集，条件满足才发发放请求。
 
@@ -285,7 +308,9 @@ MonthCardDailyRewardRequest          领取月卡每日奖励，无响应类型
 
 ## 6. 配置表
 
-配置表不在游戏包里，是 Cocos 的独立远程 bundle `config_cn`，运行时从 `https://dhyaoj-cdn.khlgamen.com/HotUpdateRes/wx/remote/config_cn/` 下载，整包被打成单个 JSON，共 **591 张表**。三个来源按优先级：环境变量 `CW_CONFIG_PACK`、`work/cdn/config_cn_pack.json`、微信缓存 `%APPDATA%\Tencent\xwechat\radium\users\*\applet\local\wx2ea52a972ea18e5e\usr\gamecaches\config_cn\*.json`。
+配置表不在游戏包里，是 Cocos 的独立远程 bundle `config_cn`。2026-11-13 实测客户端 1.14.5 读取 `https://dhyaoj-cdn.khlgamen.com/HotUpdateRes/wx/1.14.5/version.manifest`，发布版本为 1.14.5.112，`bundleVers.config_cn=f6b95`、`bundleVers.world_map=cda1a`。先获取 `remote/config_cn/config.<版本>.json`，再按 `packs/uuids/versions.import` 取得实际 JSON 数据包；当前为 635 张表。地图也按同一发布清单的版本和资源索引下载，不将旧地图与新配置混用。
+
+控制台和 CLI 持续挂机启动检查并默认每 30 分钟复查，配置与地图验证后保存在 `work/cdn/resources/<版本目录>/`，最后原子替换 `active.json`。旧任务保留配置及地图目录快照，下一轮重新读取新配置。配置来源优先级为 `CW_CONFIG_PACK` 显式文件、已验证远程版本、按修改时间选择的本地同步副本/微信缓存。显式文件会停用远程更新；下载失败不破坏已有版本。`npm run sync-resources` 可手动触发，`CW_RESOURCE_UPDATE_MINUTES` 调整间隔，`GET /api/resources` 查询状态。客户端大版本需另外确认兼容性后调整 `CW_RESOURCE_APP_VERSION`，协议代码仍来自本机客户端包。
 
 `src/config.mjs` 负责加载，`node tools/sync-config.mjs` 把缓存快照到 `work/cdn/`，`node src/app.mjs config [表名]` 查看。
 
@@ -334,8 +359,8 @@ node src/app.mjs actions            # 列出动作目录
 node src/app.mjs act <id> k=v --yes # 执行单个动作，需显式授权
 node src/app.mjs loot --dry         # 预览一键领取计划，不发任何请求
 node src/app.mjs loot --yes         # 执行一键领取，需显式授权
-node src/app.mjs heroes --dry       # 预览英雄养成计划，不发任何请求
-node src/app.mjs heroes --yes       # 执行英雄升级/升星/技能，需显式授权
+node src/app.mjs heroes --dry       # 读取账号状态，预览指定英雄的养成计划
+node src/app.mjs heroes --yes       # 按该账号的指定英雄及养成开关执行
 node src/app.mjs dailies --dry      # 调研 17 项日常任务各能不能做
 node src/app.mjs dailies --yes      # 自动完成能做的日常并领奖，需显式授权
 node src/app.mjs dailies --yes --paid  # 允许花钻石的日常（点金/折扣商店）
@@ -376,8 +401,7 @@ node tools/selftest-describe.mjs    # 字段布局还原自检
 
 ## 11. 英雄养成与日常任务（协议侧自动化）
 
-新增两个模块：`src/heroes.mjs`（升级 / 升星 / 技能）与 `src/dailies.mjs`（每日任务驱动注册表）。
-两者都是「只读探测 → 算出计划 → 显式授权后逐条执行」，网页控制台对应「英雄养成」与「日常任务」两个页签。
+英雄养成使用 `src/heroes.mjs` 规划指定英雄的动作，每日任务由 `src/dailies.mjs` 调度。当前账号在挂机配置中选择英雄、配置动作和查看只读计划预览，留空时暂停养成，开启后随挂机执行。[指定英雄养成](console-guide.md#指定英雄养成)
 
 ### 11.1 升星一次只涨一星
 
@@ -416,7 +440,7 @@ node tools/selftest-describe.mjs    # 字段布局还原自检
 `GameClient.sendWatch(name, body, {window})` 为无响应请求开一个观察窗口（守到 prompt 即被拒，
 窗口内没动静即成功），`GameClient.attributePrompt()` 按上面的顺序规则认领。
 
-### 11.4 本轮实测结果
+### 11.4 早期版本实测结果
 
 英雄养成：7 个英雄全部从 lv45 升到玩家等级允许的上限 lv55；蜜雪 2→8 星、杰森 1→2 星
 （共 24 个万能碎片）；蜜雪技能 1、2 各升到 2 级（20 本橙技能书）。共 9 条请求，全部成功，
@@ -466,6 +490,10 @@ node tools/selftest-describe.mjs    # 字段布局还原自检
 - 人口由客户端计算，`population = GameParamCfg 初始人口 + Σ 已建成民居当前等级的「人口增加」`，
   `maxPopulation = GameParamCfg 初始人口上限(10) + Σ「人口上限」`。协议里没有，计划器只能按同样口径离线复算。
 - `DispFactory{factoryQ:[{idx, productId, finishTime}], finishedProducts[], autoProductId}`。
+- 微信 v76 客户端在已建成工厂升级时仍可打开 `FactoryPop`。普通下单检查当前建筑等级、配方材料、库存和队列空间。首次建造中的 0 级地块尚不能生产。
+- `TipsDescCfg` 的「自动生产」说明和 `MonthCardCfg.effectList` 确认有效普通月卡提供「第二生产位」，两件产品可同时加工。当前高级月卡和 VIP 等级表均未单独提供这一效果。月卡按服务器时间判断，`endTime = -1` 表示永久。
+- 游戏内「自动生产」说明列出的顺序是本厂所选产品、短时可生产候补、库存最少的可生产候补。模拟按实际耗时不超过 5 秒划入短件档，含恰好 5 秒。主产物缺料或已达存量上限才转候补。缺料时可收取供应工厂已完成的材料，选种厂除外。游戏原生功能可以离线继续，直到该厂所有产品都不可生产。说明没有给出多个短件之间的完整排序，工具在同档内取预计库存最少的，同量沿用配方表顺序。
+- 同一工厂按 `factoryQ` 的数组顺序排队，`idx` 标识任务。每个已开工任务采用各自的 `finishTime`。临近月卡到期时，尚未开工的任务仅在预计能于到期前完成时计入第二位。跨到期时的实际开工行为尚无服务端样本。
 - 常量散在几张 param 表里：`制造位上限=6` 在 `BuildingProduceParamCfg`，
   `产品存量初始上限=50`、`初始人口上限=10` 在 `GameParamCfg`，`订单每日上限=40` 在 `OrderParamCfg`。
   按名字查时要跨表查，只查一张表会拿到 0（本轮踩过：制造位上限读成 0，导致所有工厂都被判定为队列已满）。
@@ -491,11 +519,7 @@ node tools/selftest-describe.mjs    # 字段布局还原自检
 `finishedProducts` 立刻清空，`生鱼片 18→19`、`淡水 15→16`、`布匹 12→13`、`救生衣 9→10`，
 响应体是 `{"products":{"asset":[{"type":0,"id":"生鱼片","num":1}]}}`。
 
-实测（排产）：`StartFactoryProduceRequest` 入队时 `finishTime` 就是当前时刻，
-5 秒内该队列项消失并出现在 `finishedProducts` —— 即这条请求一次只产 1 件且**即时完成**，
-`BuildingProduceCfg.produceTime`（90/300 秒）在界面上是倒计时展示，不是这条请求的等待时间。
-所以循环里每轮「收成品 + 排产」是正常的一进一出，不是重复发同一个请求：
-只有当队列里已经有同一个 `productId` 时计划器才会跳过（此时它会去挑别的配方）。
+每条 `StartFactoryProduceRequest` 排入一件产品。早期账号实测中，有任务在入队后 5 秒内就进入了 `finishedProducts`。排产核对同时检查在产队列和待收数量，实际开工的任务以各自的服务端 `finishTime` 为准。需求缺多件时，同一产品可在队列中出现多次。
 
 ### 12.4 资源田：静态数据在客户端地图 bundle 里
 
@@ -630,10 +654,10 @@ node tools/selftest-describe.mjs    # 字段布局还原自检
 
 ### 13.4 网页控制台
 
-- 控制台有总览、挂机、游戏配置、建筑一览、挑战、资源与玩法、账号七个页签。资源与玩法下分日常、联盟、仓库、英雄与装备、材料与订单、礼包兑换；原活动入口保留在材料与订单中，按限时、周期、常驻分类。运行日志显示操作结果和跳过原因，可筛选警告与错误。
-- 账号页支持从电脑微信或抖音添加账号，以及导出、暂停和恢复托管。开始采集前有勾选和倒计时确认。
+- 控制台主导航包括总览、挂机配置、建筑一览、挑战、阵容、活动、杂项和账号。登录设置位于账号卡片上。阵容页管理已保存的搭配，新建或编辑时可将推荐阵容填入草稿。杂项下分联盟、仓库、英雄与装备、礼包兑换、日常任务、商店和聊天，默认打开联盟。活动按限时、周期、常驻分类。运行日志显示操作结果和跳过原因，可筛选警告与错误。
+- 账号页支持从电脑微信或抖音添加账号，以及导出账号。开始采集前有勾选和倒计时确认。页头分别提供挂机与托管控制，**暂停挂机** 停止自动循环并保留连接，控制台手动操作继续可用。**暂停托管** 停止任务并断开连接，退出游戏后可点击 **恢复托管** 按已保存的轮数和间隔运行。
 - 手动交居民订单、装备强化、试炼挑战和海盗出征等操作按账号排队，点击后可在主日志查看结果。
-- 挂机页展示模块开关，旁边的“配置”跳到游戏配置对应项目；游戏配置分基地、世界、英雄、日常与活动四类。保存只更新当前账号设置，不会启动挂机；已在运行的挂机在后续检查时使用新设置。首杀连续推进、主线自动挑战和联盟互助仍需单独启动。
+- 挂机页展示模块开关，旁边的“配置”跳到游戏配置对应项目；挂机配置分为基地、世界、英雄、藏品、装备、日常六类。保存只更新当前账号设置，不会启动挂机；已在运行的挂机在后续检查时使用新设置。首杀连续推进、主线自动挑战和联盟互助仍需单独启动。
 
 原主分支保存的开关继续保留，原有消费项目不会因迁移而自动开启。下面这些原有规则可在游戏配置中编辑；开启对应详细模块后，由详细模块接管，日志说明跳过原因，避免两套规则重复执行。关闭详细模块后，仍按已明确开启的原有规则运行。
 
@@ -641,20 +665,26 @@ node tools/selftest-describe.mjs    # 字段布局还原自检
 | --- | --- | --- |
 | 联盟订单 | 游戏配置 → 世界 → 联盟订单 | 保留原有独立服务。 |
 | 联盟情报派遣、舰队维修 | 游戏配置 → 世界 → 联盟情报 | 开启联盟情报自动处理后，由详细情报模块接管。 |
-| 装备制造领取、续产 | 游戏配置 → 英雄 → 装备制造原有规则 | 开启基地中的装备自动锻造后，由详细锻造模块接管。 |
+| 装备制造领取、续产 | 挂机配置 → 装备 → 装备自动锻造 | 选择工厂并开启总开关后，分别控制自动领取和续产，只领取无需配方。原生模式需月卡权益，启用后由游戏自身处理，工具的配方和万能材料设置暂停生效，自动分解也会暂停；保存后需运行挂机同步，预览不执行动作。 |
 | 博物馆领奖、探险 | 游戏配置 → 基地 → 博物馆探宝 | 基地执行总开关与自动探宝同时开启时，由详细博物馆模块接管。 |
 | 海兽成熟领取、培育 | 游戏配置 → 基地 → 海兽培育室 | 基地执行总开关与海兽培育总开关同时开启时，由详细海兽模块接管。 |
 
 ### 13.5 v75 客户端核对的挂机规则
 
-以下规则读自 v75 客户端和配置表，均由离线测试覆盖，尚未在真实账号上验证。
+以下规则读自 v75/v76 客户端和配置表，均由离线测试覆盖；其中海商王已增加真实账号只读和受保护单步门控验证（2026-11-13 08:35 实测处于 10:00–22:00 窗口外，未发送写请求），完整跨港航程仍需按实际到港结果确认。
 
-- **世界在线奖励：** `CounterInfoRequest` 的 `DAILY_WORLD_ONLINE_RWD` 给出已领档位和上次领取时间。当天 20:00 后开放，上次领取已在 21:00 后则当天结束，每档按上次领取时间计时。领取请求没有声明回包类型，所以用重新读取的计数确认结果。
+- **领取城战在线奖励** 使用 `CounterInfoRequest` 返回的 `DAILY_WORLD_ONLINE_RWD` 核对已领档位和上次领取时间。当天 20:00 后开放，每档从上次领取时计时。上一档在 21:00 前领取，当天仍可在到期后补领下一档。系统回读计数确认到账。旧配置中的「世界在线奖励」会并入此开关。
 - **海商王联盟任务：** `TradeGotTaskRequest` 的字段是 `day`，按天领取，只领活动已进行到的天数。活动时间取自 `SCAllActivity.trade`。
+- **海商王情报共享（#31，v76）：** `TradeCityReportRequest` 仅需 `cityId`，没有对应 `TradeCityReportResponse`；客户端在本港 `TradeCityResponse.isReport` 为 false 时共享，通过 `SCTradeCityReport` 更新情报。自动共享默认开启但仍受走商及所属分组开关控制，只处理已经停靠的当前港；发送后回读 `isReport` 为 true 才确认“本港情报已共享”，不能凭联盟 `guildReportNum` 增加认定本人首报。紧缺每天首个贸易时刻更新（当前为北京时间10:00），不是每两小时价格刷新；防重按活动期次、联盟、港口及紧缺周期隔离，未知结果先核对，不盲目重发，记录与买卖待确认状态分开。已有共享跳过，失败不阻塞交易，达到利润上限仍可共享当前港。2026-11-14 真实读取时本港已共享、联盟17港均已有紧缺情报和共享人，因此未发送共享请求，写入成功分支尚未在线验证。
+- **海商王走商（2026-11-12 核对 v76）：** `TradeGuildRadarResponse.radar` 提供可航行港口，未共享紧缺货仍可选港；不能用场景全部城市替代商港列表。客户端 `TradeUtil.openCiytTrade` 只查询当前港，未确认异地 `TradeCity` 可读，因此远端收益统一标为风险折扣估算，到港重读实价。`TradePlayerGoods` 的 `pid/goodsId/num/buyPrice/cityId` 是独立采购批次；禁止在来源港出售。`DispTradeGoods.stock` 为已购量，可购库存是 `TradeGoodsCfg.maxCount-stock`，且联盟共享，发送前须复查。`ActivityTradeCfg` 提供贸易时段、航程、加速时长和报价库存刷新；`TipsDescCfg[海商王]` 说明紧缺每天首个贸易时刻更新，不等于每次价格刷新。亏损不享受利润加成、不增加累计利润；普通清仓按配置的亏损上限出售，隔夜船货在次日开市按实价清舱。
+- **海商王指针与升级：** 加速使用 `TradeSpeedRequest.useNum` 和已有道具 `海商王加速`，回包 `TradeSpeedResponse.moveEndTime` 必须配合同一航程提前的状态及完整库存回读确认；原航程自然到港不能证明未知加速成功。指针默认关闭，开启后默认使用稳定模式。最后一个交易日收盘前一程内，若可用指针足以直接到港，且来得及逐批卖完船上可售货物，就用针到港。`TradeShipCfg.upMoney` 是累计利润解锁门槛，`upCost` 才是钻石费用；船舶升级默认关闭，开启后在贸易时段按已实现的累计利润逐级解锁，并回读船级和钻石余额。升级以本期配置的最高船级为目标，按实际余额支付并独立记账。指南针补购另设每日预算。新策略已完成离线真实协议、HTTP、监控调度回归，并已在真实账号上完成只读状态和窗口外单步门控验证；完整两小时航程的成交结果仍以实际到港回读为准。
 - **赛季任务：** `GotSeasonTaskRequest` 没有字段，一次领取所有已达标档位。
+- **海商王跨时段出航（v76）**。客户端在港口买卖入口调用 `TradeUtil.canTrade` 检查每日贸易时段。商情面板的出航入口 `TradeMessageView._onMoveToCity` 检查在途状态，选定其他港口后可发送 `TradeMoveRequest`。当日来不及成交且次日仍开市时，挂机按剩余采购次数、联盟库存、舱位和本金尽量装满。目的港必须能出售整船货。开市时按出航快照逐批读取实价，平价或亏损也出售，清完再开始首轮采购。
+- **开市前的选港与成本**。游戏说明 `TipsDescCfg` 写明港口特产固定，紧缺货每日 10 点更新，库存由同盟共享。首日选采购港时，用 `TradeGoodsCfg.unitPrice`、载重和本金比较能承接的特产货值。隔夜选销港时，用各货种的实际投入本金衡量与目的港特产重合的风险。两种场景都参考开市前可抵达的可见同盟在途船。出航前的成本比例是整船进价除以按商品基准价计算的总货值，次日盈亏由实际成交价决定。
+- **海商王抢货时机（v76）：** `TradeInfoResponse.worldCargo` 和 `SCTradeCargoMove.cargo` 提供可见玩家、联盟编号、船级和航程。计算采购顺位只计同盟、同港、同轮补货的在途船。刷新窗口加速在设置的窗口内比较采购顺位。用本期同港同一历史刷新周期的两份实价和库存，分别按早到、晚到时能买到的组合估算差额，次优货也参与配货。自然领先或缺少可比记录时保留抢货用针。对手的货舱、停港等待者和目标商品不可见，成交以本船到港时的报价为准。
 - **红点：** `SCRedPoint` 带 `num` 表示有待处理事项，不带表示已清除。33 跨服排行、41 世界宝藏、42 收到互助、43 新求助、53 海商王任务、64 联盟职级、65 博物馆。
 - **联盟互助：** 每轮只响应一次，下一轮读到库存已扣减后才继续。
-- **世界宝藏：** 需要 `GuildTitleCfg.treasureLoot` 为 1，每日奖励次数读 `TreasureLootParamCfg`，每队消耗 `进攻宝藏消耗汽油`。工具避开 20:00 到 21:00，不去其他联盟占领的宝藏，舰队返回前不再派下一队。
+- **世界宝藏：** 需要 `GuildTitleCfg.treasureLoot` 为 1，每日奖励次数读 `TreasureLootParamCfg`，每队消耗 `进攻宝藏消耗汽油`。旧 `schedule.treasureLoot` 派遣入口已停用，自动参与统一由“世界 → 万吨巨轮”的 `treasure.enabled` 及其舰队、跟随、筛选和争夺权限设置控制。
 
 ### 13.6 玩法结果如何确认
 
@@ -664,14 +694,16 @@ node tools/selftest-describe.mjs    # 字段布局还原自检
 | --- | --- |
 | 保存远征舰队首次编队 | 发送 `FleetSaveFormationRequest` 后，从海面建筑重读每个站位的英雄，再用 `MyFleetsRequest` 单独检查世界地图是否列出该队。 |
 | 应用推荐阵容 | 主线、远征和积分赛分别走 `SaveFormationRequest{module:1}`、`ExpeditionSaveFormationRequest`、`LeagueSaveFormationRequest`，用回包核对站位。舰队走 `FleetSaveFormationRequest`，从海面建筑重读确认。海兽保持原值，舰队与客户端一样不发 `petUid`。这些写操作只有离线测试，尚未在真实账号验证。 |
+| 保存阵容与临时挑战 | V76 的主线、普通试炼和竞技场防守共用 `FormationModule.MAINLINE=1`。`GetFormationRequest` 读取完整 `Formation{presetId,heroPositions,petUid}`，`SaveFormationRequest` 切换后再次读取确认。每场挑战持久保存原阵容，确认战果后恢复并回读。`petUid` 以十进制字符串保存，编码时转换为精确 low/high。待恢复记录带角色和原区服，第三套阵容进入人工处理。写入路径已做离线回归，真实账号验证待补。 |
 | 联动活动签到 | `ClaimActivityDailyCheckInRewardRequest{activityId, checkId}`。客户端按开放日算当天，`signDay` 早于当天的是补签，服务端扣钻石（`dailyActive.checkRuby`）。工具只发当天的 `rewardId`，两个开放时间不在同一天时跳过，用回包 `checkId` 核对。 |
 | 联动活动活跃 | `ClaimActivityDailyActiveRewardRequest`，每次领下一档，回包 `claimedId` 递增。分数来自 `SCAllActivity` 和 `SCActivityActiveScoreUpdate`。 |
 | 联动每日免费礼包 | `ClaimDailyCombGiftRequest`、`ClaimFreeSelectGiftRequest` 只发 `price` 为 0 的礼包。没有响应类型，靠 `sendWatch` 和道具推送确认。服务端只在登录时下发状态，跨天按客户端 `dailyReset` 在本地清空。 |
 | 走江踏浪 | `SnowballDetailRequest` 读积分和档位，`SnowballClaimGiftRequest` 领免费礼包，`SnowballClaimRewardRequest` 领达标档位。不开局，不买体力。 |
 | 抽奖 | `SpinCompassWheelRequest{num:1}` 只在 `CompassWheelInfoResponse.cost` 是抽奖券时发送，`WeekLotteryPrizeRequest{times:1}` 只在持有周转盘币时发送。各开关默认关闭。罗盘张数按账号设置，默认 10 张，周抽奖每轮最多 10 次。 |
-| 周活动奖励 | 累充 `WeekChargeGotRewardRequest`、升星 `WeekHeroStarGotRewardRequest`、芯片 `WeekChipGotFreeRequest`、翻牌 `GotUniqueLotteryFreeRequest`、周订单 `WeekOrderGotFinalRequest`。提交周订单 `FinishWeekOrderRequest` 接入材料预留，默认关闭。 |
+| 周活动奖励 | 累充 `WeekChargeGotRewardRequest`、升星 `WeekHeroStarGotRewardRequest`、芯片 `WeekChipGotFreeRequest`、翻牌 `GotUniqueLotteryFreeRequest`。 |
+| 不差钱商人 | 客户端通过 `ACTIVITY_EXCHANGE` 独立入口打开 `ActivityExchangePop`，活动名来自 `WeekOrderPeriodCfg.activeName`，订单使用内部 `WeekOrder` 协议。活动 → 不差钱商人统一展示状态、手动操作与三项自动配置，修改后按账号自动保存，未开放或未连接时也可编辑。原字段 `schedule.weekOrderSubmit` 控制自动完成，`weekOrder.allowDiamonds` 控制缺料钻石补齐，两项默认关闭；`schedule.weekOrderFinal` 控制最终奖励。已有账号选择继续使用。补料按 `ItemPriceCfg.rubyPrice` 报价，通过 `CommonBuyGoodsRequest` 购买当前缺口，确认库存后调用 `FinishWeekOrderRequest`，最终奖励使用 `WeekOrderGotFinalRequest`。消费共用全局钻石预算、保留量及手动订单持久防重记录。 |
 | VIP 每日奖励 | `GotVipDailyRewardRequest{vipLevel}`，只领不高于当前等级且未领的档位。 |
-| 战报奖励 | 奖励留在 `CampaignReport`（`rewards`、`received`）里，不会自动到账。从 `CampaignReportsRequest{pageNo:0}` 开始完整分页，列表不完整时不发领取。对确有奖励且 `received:false` 的战报发送 `QuickGotCampaignReportRequest{all:true}`，必须收到含实际奖励的通用 `GotRewardResponse`，并完整重读确认本批每个精确 UID 均为 `received:true`，才记录成功。`SCNewCampaignReport` 推送新战报。 |
+| 战报奖励 | 奖励留在 `CampaignReport`（`rewards`、`received`）里，不会自动到账。从 `CampaignReportsRequest{pageNo:0}` 按总数分页，以精确 UID 去重，不受原 200 页上限限制。空页、重复编号或总数变化时重新读取一次，不合并两次快照。列表完整时使用 `QuickGotCampaignReportRequest{all:true}`；仍不完整时仅将已读到、确有奖励且 `received:false` 的编号分批发送 `{all:false,campaignId:[...]}`，每批最多 10 条，并说明其余战报待同步。必须收到含实际奖励的通用 `GotRewardResponse`，再回读确认本批每个精确 UID 均为 `received:true`，才记录本批成功；未读到、未领或结果未知均不算确认，不因缺页绕过前次未确认记录。发送后暂停仍完成只读核对，暂停期间不再发下一批。`SCNewCampaignReport` 推送新战报。 |
 | 开服冲榜 | `OpenRankType`：1 订单、2 闯关、3 剿匪、4 战力。`OpenRankInfoRequest{type}` 返回 `progress`、`gotRewardId`、`leaderBoard`，`GotOpenRankRewardRequest{type, id: 配置 score}` 领积分奖励。排名奖励含联盟礼包，由服务端结算。协议里没有海盗组队或集结，"多人"体现在共享地图目标和全服排名。 |
 | 海盗首杀 | 派遣前重新核对目标、舰队、耐久和汽油。出征走 `ChallengePirateRequest`，战斗推送只说明目标战况，个人首杀以角色自己的击杀记录为准。 |
 | 装备穿戴和强化 | 穿戴后核对装备归属。强化前核对画面中显示的等级和材料费，发包后从 `EquipsResponse` 核对新等级。 |
@@ -703,7 +735,8 @@ node tools/selftest-describe.mjs    # 字段布局还原自检
 - 广告礼包配置为 `price<0`：`LinkageLSRLimitPackCfg#1001` 与 `SnowBallGiftCfg#1001`。两者 packId 相同，靠 type 区分。罗盘状态在子活动 10 的 `dailySelectGift.boughtTimes`，只随登录快照同步，所以被服务器拒绝（非“未完成”）时当天不再申请；走江状态由 `SnowballDetailRequest.giftBuy` 回读。
 - 挂机广告按钮只在 `服务器时间 - afkStartTime - 1 <= 60` 时显示。第三方记录中超出窗口也领取成功，且金币数与“已挂机时长 + 2 小时”吻合，但工具仍按客户端窗口执行，避免额外偏离客户端行为。
 - `DispFactoryJob.idx` 是 optional，0 号队列可能不在线路上出现，读取时按 0 处理。`finishTime` 为 0 表示未开工，客户端不提供加速。
-- 展柜到期由客户端补发 `MuseumFinishCaseUpgradeRequest{exhibitionId,caseIndex}`；工具没有其他展柜升级入口，由广告加速开关一并处理。
+- 展柜到期由客户端补发 `MuseumFinishCaseUpgradeRequest{exhibitionId,caseIndex}`；开启自动解锁展位后，工具用 `MuseumUpgradeCaseRequest` 发起首次施工，到期后提交完工。展柜广告加速也会处理到期施工，两个入口共用完工记录。
+- 无免广告权益时的等待领取不限制客户端 appId、语言或角色渠道身份，只核对 `AdvChannelCfg` 开放状态和广告模块等级。
 - 实现位于 `ad-shop.mjs` 的 `adAccess`、`takeAdSlot`、`prepareAd` 与 `ad-rewards.mjs`。
 
 ## 14. 漫剧、擂台赛与赛季宝箱
@@ -723,10 +756,41 @@ node tools/selftest-describe.mjs    # 字段布局还原自检
 
 ## 15. 装备分解、海兽放生与城战选城（v76）
 
-- `DispEquip.star` 是锻造随机得到的装备星级，只影响 `EquipAttrCfg` 的等级上限，不代表已养成；自动分解只看 `level <= 1`、`refineLv == 0` 且没有属性洗练记录。`DispPet` 的 `level` 和 `star` 才表示海兽已投入养成。
+- 海兽升级使用 `PetLevelUpRequest{buildingId}`，一次升一级。下一等级的角色等级要求与经验消耗取自 `PetLevelCfg`。发送前以 `OnWaterResponse.building[].petServe.petUid` 核对值守位置，发送后从 `AllPetResponse.pets` 按完整 UID 回读等级。升级名单也用于自动放生保护。
+
+- `DispEquip.star` 是锻造随机得到的装备星级，自动分解要求 `level <= 1`、`refineLv == 0` 且没有属性洗练记录。
+- 自动放生处理所选品质的海兽，包括已升级、升星、进阶或洗练的海兽。值守、主队、舰队、远征、极限试炼和积分赛编队中的海兽会跳过。巅峰擂台赛开放且本人取得参赛资格时，还会核对 `TournamentFormationResponse.team[].formation.petUid`。批量放生被拒时会回读占用和库存，确认有海兽刚被占用后，仅重试原批次中仍符合条件的 UID。
+- 分解和放生在对应模块每轮检查中扫描库存。上次结果待确认时，完整库存中已消失的 UID 自动核销，已确认 UID 保留标记以避免旧库存回显后重复发送。在场 UID 连续两次符合对应的分解或放生条件时可重试，否则解除旧待确认记录。账号连接、设置变化或暂停会中止发送前检查。
 - 当前协议没有 `LeagueFormationRequest`；本人的积分赛编队从 `LeagueInfoResponse.ownFormations`（字段 5，重复 `LeagueFormation`）读取，`LeagueFormationResponse` 只用于保存编队。
 - `WorldCity` 的本盟现场数量由 `attackFleetNum + priorityAtkFleetNum` 加上 `battlePoints` 中左侧非 NPC 且属于本盟的交战点组成；已同步在途舰队从 `WorldInfoResponse.fleets` 读取：`state == 2`、`targetCityId` 为目标城、`owner.guildId` 为本盟，并按 `owner.playerId` 排除 MyFleets 已统计的本人舰队。归属或数量无法确认时不当作 0。
-- `SetFleetAutoFightRequest { buildingIds[], isOn }` 没有配套响应；关闭后回读 `MyFleetsResponse.fleets[].autoFight.isOn` 确认。城战原生委任设置 -1 按 VIP 额度等待，0 关闭后接管，N 表示原生先用 N 次再关闭。
+- `SetFleetAutoFightRequest { buildingIds[], isOn }` 没有配套响应；关闭后回读 `MyFleetsResponse.fleets[].autoFight.isOn` 确认。VIP 配置确认原生委任未解锁时，工具直接接管所选舰队。已解锁时，防守队在城战时段首次检查就关闭委任。进攻队设 -1 按 VIP 额度等待，0 关闭后接管，正数先用指定次数（最多用完 VIP 额度）再关闭。
+
+### 城战防守与逐队职责（#28）
+
+依据当前 v76 客户端 `CityMenuPop`、`SelectTroopPop`、`TroopAppointPop`、`WorldModelManager` 及配置 `TipsDescCfg` 中的城战规则：
+
+- 进攻与前往己城共同使用 `MoveFleetsToCityRequest { buildingId: string[], cityId }`。协议无攻守角色字段，服务器按城市归属处理。`CityDefenceRequest { cityId }` 只读取守军列表，不能用作派遣。选择某个 `buildingId` 即可单独派指定远征舰队，沿用该队已保存的英雄编队。
+- `SelectTroopPop._refreshPetrolCost` 对 `isMyCity(cityId)` 不计汽油，敌城才按联盟主城与目标城的距离计算。防守行军费用为0，正常维修仍按报价付费。`_isTroopIdle` 排除已在目标城市的舰队，不重复派同城。
+- 游戏允许平时前往己城；工具自动防守只覆盖服务器城战时段内 `declaration.defenceGuildIdx === ownGuildIdx` 且 `liveCity.guildIdx === ownGuildIdx` 的有效受宣战城市。同一己城受到多个联盟宣战时去重，不自动转攻失守城市。进攻保持本盟宣战与实时敌方归属双重检查。
+- `cityWar.fleetIds` 仍是统一参与名单；新增 `cityWar.defenceFleetIds` 为其子集，名单内为防守，其余为进攻，旧数据补空列表。目标选择、少队排序和城战意向预留分别按职责处理；无对应目标时等待，真实在途/未知任务仍由持久账本锁定。
+- 进攻侧使用 `cityWar.targetMode`、`targetPriority`、`cityRefs`，防守侧使用 `defenceTargetMode`、`defenceTargetPriority`、`defenceCityRefs`。两侧分别选择联盟有效目标或指定城市，并各自设置优先策略。读取旧存储和导入配置时，缺少的防守目标字段复制原共享设置，已有独立设置按原值载入。
+- 选城、排序、舰队意向预留、发送前复核和地图详情按目标职责读取对应配置。指定模式只使用该侧城市名单，场景、宣战或实时归属不匹配时跳过。启用人数优先的一侧在数量未知时等待选城，其有效目标仍参与舰队预留。
+- 防守采用 `defenceFleetNum + priorityDefFleetNum` 加右侧本盟非 NPC 交战点，进攻采用左侧；防守队列是服务器原始计数，不能据此承诺已剔除所有 NPC。双方均加入本盟已同步在途和本轮计划数量；防守费用为0，因此使用地图实际距离比较远近。
+- 原生委任只有每队开关，跟随联盟集结城市，可进攻也可防守，无法分别固定职责。防守队开战后直接接管，即使当前没有受攻己城也先关闭原生委任并回读确认，再等待有效目标。进攻队继续遵循 `nativeCommissionLimit`。
+- 无 `MoveFleetsToCityResponse`；发送后读 `MyFleetsResponse`，以目标城行军、交战/排队或外驻状态确认。0汽油仍预留派遣次数与舰队键，未知结果跨重连/换日保留；仅空闲不能视为成功。同一目标在最后读取后仍可能易帜，现有协议没有原子化锁定防守角色的能力。
+- 维修门槛沿用配置“攻城战消耗耐久”和用户比例，不将其等同所有战斗实际扣除：配置说明对城防 NPC 与对玩家舰队的消耗不同，未发现单独的防守耐久参数。
+
+验证使用虚构账号和真实协议编解码的离线夹具，未进行真实账号城战派遣。
+
+### 世界地图点城操作
+
+手动调动使用 `MoveFleetsToCityRequest`，每次只发送玩家选中的一支舰队。可随时免费前往其他本盟城市，进攻使用本盟宣战记录、当前城战时间和距离报价。选舰时同时读取本人舰队和已建成的舰队编队，并排除驻外、已预留和派遣结果待确认的舰队。手动进攻的汽油计入城战用量，次数单独记录。
+
+宣战使用 `DeclareWarRequest { cityId }`。界面从 `GuildInfoResponse.myTitle` 核对盟主或副盟主身份，同时检查本盟已有目标数、相邻领地、黑潮范围、赛季城市等级和干扰器。提交后读取 `WarDeclarationResponse.declarations`，匹配本盟和目标城后显示成功。
+
+点「前往」可将舰队调往本盟城池，包括正在受攻的城池。高级募兵使用 `CityRecruitDefenceRequest`，资格取自 `VipLevelCfg`，每枚令牌的增兵数取自 `GuildParamCfg`。发出后核对本城守军增长和个人联盟募兵令扣减。
+
+设置联盟集结使用 `SetAssembleCityRequest`，回读 `WarDeclarationResponse.assembleCityId`。可在本盟已宣战或正在受攻的非主城间切换。撤销宣战使用 `CancelDeclareWarRequest`，本盟至少保留一个进攻目标，费用取自 `WorldParamCfg` 的「取消宣战消耗」。原宣战期内目标消失、城池归属相符且个人钻石扣减符合报价后才确认。
 
 ## 16. 藏品养成协议（v76）
 
@@ -736,3 +800,28 @@ node tools/selftest-describe.mjs    # 字段布局还原自检
 - 套装：`AntiqueSuitLevelUpRequest {id}`。普通套装激活需集齐本套装全部藏品，红色套装（`colorIndex >= 4`）至少激活 2 件；激活本身不消耗资源。升级消耗 `AntiqueSuitLvCfg` 中 `maxLevel >= 目标等级` 的首行，上限还要受 `AntiqueMasterLvCfg[masterLv].maxSuitLv` 限制。
 - 大师：`AntiqueMasterLevelUpRequest`（无参数）返回 `AntiqueMasterLevelUpResponse.masterLv`；目标等级要求 `AntiqueMasterLvCfg.totalStarNum` 不大于当前已激活藏品星级总和，消耗 `costArr`（通常为“藏品大师经验”）。
 - 当前协议没有激活、升星、套装升级的专属响应，成功时通过 `SCAntiqueUpdate` / `SCAntiqueSuitUpdate` 推送并回读 `AllAntiqueResponse` 确认。
+
+## 17. 商店手动购买（v76）
+
+统一入口为杂项 → 商店。只读列表使用已经连接的明确账号，不因打开页面自动登录；购买与现有挂机写操作共用账号队列。
+
+| 商店 | 查询 | 购买／领取 |
+| --- | --- | --- |
+| VIP | `ShopInfoRequest{type:3}` | `BuyShopProductRequest{type:3,id,num}` |
+| 竞技场 | `ShopInfoRequest{type:1}` | `BuyShopProductRequest{type:1,id,num}` |
+| 联盟 | `ShopInfoRequest{type:2}` | `BuyShopProductRequest{type:2,id,num}` |
+| 水姆 | `ShopInfoRequest{type:13}` | `BuyShopProductRequest{type:13,id,num}` |
+| 积分赛 | `ShopInfoRequest{type:4}` | `BuyShopProductRequest{type:4,id,num}` |
+| 折扣 | `DiscountShopRequest{}` | `DiscountShopBuyRequest{id}` |
+| 广告 | `AdvShopInfoRequest{}` | `WatchAdvRequest{type:2,id}` 后 `GotAdvRewardRequest{id}` |
+
+- `ShopSortCfg` 是界面页签编号，不是协议类型。水姆对应 `GUILD_SHIP_SHOP=13`，芯片商店 `CHIP_SHOP=7` 不在此次入口中。
+- 通用商品的 `price.num` 为当前单价；VIP 配置的折扣标签不再次乘价。水姆在 `halfEndTime` 大于服务端当前秒时按 50% 向下取整，否则使用原单价。折扣商店独立按 `floor(price * discount)` 计算。
+- 商品、价格、VIP 限制、限购和积分赛段位门槛来自服务器；积分赛资格核对 `LeagueInfoResponse.dan`，不用 `roomDan` 或预测段位。排序表主要提供商品编号和排序，不据此猜测费用或限购。`limitBuyTimes=0` 按客户端支持单次一件，不提供无限批量；optional 次数字段省略时按协议零值处理。
+- 折扣与 VIP 商店要求已建成商店，竞技场商店要求已建成竞技场（建筑等级大于 0）；联盟入口核对联盟开放等级和成员身份，不臆造联盟商店建筑。水姆与积分赛按角色区服赛季、开服时间和 `GameplayOpenCfg.openDays` 取开放日，积分赛另核对模块等级。
+- 通用商店购买后回读商品购买次数、库存和货币，广告按 `gotTimes` 增长核对。折扣商店的 `DiscountShopBuyResponse.reward` 是实际发放的奖励，`shopItem` 是购买后的货位，可能已补入另一件可买商品。货位编号和回执奖励与报价一致时直接确认。缺少有效回执时，须在同一刷新周期看到该货位已购买或换货，并核实原商品的奖励和扣款后才能确认。
+- 列表提供绑定账号、角色、商品和报价的短时购买凭据，发送前重新读取价格和状态，报价变化需刷新并重新确认。未知结果保留持久防重记录，不盲目重试或只凭净余额变化判定成功。手动商店钻石购买须单独确认，按实际余额和商品限购校验，用量记入 `manualShopDiamonds`。折扣商店挂机购买由本模块独立控制，按购买条件和实际余额执行，用量记入 `discountShopDiamonds`。两者均独立于全局钻石开关、每日预算和保留量。
+- 进入或切换商店、购买或刷新结束后，通过 `GET /api/shops` 读取商品。折扣商店按钮使用客户端中文资源中的“刷新”和“剩余次数”，确认后才通过 `POST /api/shops/game-refresh` 发送 `DiscountShopRefreshRequest{}`，响应为 `DiscountShopResponse{shopItem,refreshTime,refreshCount}`。
+- 折扣商店刷新费用按 `ShopRefreshCfg` 原序首个 `times >= refreshCount + 1` 的 `cost`，超出末档沿用末档；基础次数上限为最后一行 `times`，再加当前 VIP 与有效月卡的“折扣商店刷新次数”效果。当前配置前两次免费，其后每次 50 钻；不在代码中固定次数或费用。永久月卡 `endTime=-1`，其他月卡需 `endTime` 大于服务端当前秒。
+- 刷新凭据绑定角色、报价和计数。刷新按账号排队，发送前复查报价，从游戏回执核对同周期刷新次数，付费刷新另核对钻石扣款。回执缺失时可回读商店核对，结果未知时保留防重记录。刷新次数也参与折扣购买的报价及确认周期，游戏刷新后即使抽到相同商品也需要新的购买报价。手动付费刷新独立计入 `manualShopDiamonds`。
+- 本地回归优先覆盖 VIP 和竞技场的“建筑蓝图”，以隔离假服务器验证实际协议请求、扣款、奖励、限购、重复提交与未知结果恢复；新增更新流程验证免费、付费、上限、报价变化和只读获取不产生写入，不使用真实账号自动回归。

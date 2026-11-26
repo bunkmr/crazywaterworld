@@ -12,7 +12,12 @@ export const MAX_NAME_LENGTH = 127;
 export const FLAG_PLAIN = 0;
 export const FLAG_LZ4 = 1;
 
-export function createCodec(protocol, { optionalPush } = {}) {
+export function createCodec(protocol, { optionalPush, fallback } = {}) {
+  // optionalPush 可以是单个名字或一组名字。这些是服务端会主动推送、但业务
+  // 不强制要求的消息：协议表缺它们时跳过即可，绝不能因此断开整条连接。
+  // 保留字符串形式以兼容既有调用与自检。
+  const optionalNames = optionalPush == null ? null
+    : new Set(Array.isArray(optionalPush) ? optionalPush : [optionalPush]);
   function typeOf(name) {
     const type = protocol[name];
     if (!type || typeof type.encode !== 'function') {
@@ -72,7 +77,23 @@ export function createCodec(protocol, { optionalPush } = {}) {
       const payloadOffset = flagOffset + 1;
       payload = new Uint8Array(view.buffer, view.byteOffset + payloadOffset, view.byteLength - payloadOffset);
     }
-    if (name === optionalPush && !protocol[name]) return { seq, name, skipped: true };
+    if (optionalNames?.has(name)) {
+      if (!protocol[name]) {
+        // 协议表缺定义时仍给兼容层一次机会（服务端结构升级的场景）。
+        const recovered = typeof fallback === 'function' ? fallback(name, payload, protocol) : null;
+        return recovered ? { seq, name, body: recovered, recovered: true } : { seq, name, skipped: true };
+      }
+      try {
+        const body = typeOf(name).decode(Reader.create(payload));
+        return { seq, name, body };
+      } catch (error) {
+        // 协议表有定义但解不出来：多半是服务端升级了字段结构（如聊天 field1 从
+        // int32 变为嵌套消息）。先按 wire 兼容恢复真实内容；恢复不了再跳过，绝不崩连接。
+        const recovered = typeof fallback === 'function' ? fallback(name, payload, protocol) : null;
+        if (recovered) return { seq, name, body: recovered, recovered: true };
+        return { seq, name, skipped: true, skipReason: error.message };
+      }
+    }
     const body = typeOf(name).decode(Reader.create(payload));
     return { seq, name, body };
   }

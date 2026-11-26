@@ -9,6 +9,10 @@ import { loadProtocol } from '../src/proto.mjs';
 import { readTreasureLoot, planTreasureLoot, runTreasureLoot, treasureDispatchKey } from '../src/treasure-loot.mjs';
 import { runLoop } from '../src/loop.mjs';
 import { treasureFixture, treasureSettings } from './fixtures/treasure-loot.mjs';
+import { treasureCycleFixture, treasureCycleSettings } from './fixtures/treasure-cycle.mjs';
+import { readWorldTarget } from '../src/world-target.mjs';
+import { reserveDispatch } from '../src/fleet-availability.mjs';
+import { nextDailyWindowStart } from '../src/daily-time-windows.mjs';
 
 const parent = path.join(os.tmpdir(),'cw-treasure-test-runs');
 fs.mkdirSync(parent, { recursive: true });
@@ -21,10 +25,27 @@ const check = async (name, fn) => {
   catch (error) { results.push({ name, passed: false, error: error.stack }); console.error('失败：' + name + '\n' + error.stack); }
 };
 async function preview(fixture, settings, options) {
-  return planTreasureLoot(await readTreasureLoot(fixture.client, fixture.protocol, fixture.config, fixture.player), fixture.config, settings, options);
+  return planTreasureLoot(await readTreasureLoot(fixture.client, fixture.protocol, fixture.config, fixture.player, { preferences: settings.treasure }), fixture.config, settings, options);
 }
 async function run(fixture, settings, usage = ledger(), options = {}) {
   return runTreasureLoot(fixture.client, fixture.protocol, fixture.config, fixture.player, { getSettings: () => settings, ledger: usage, ...options });
+}
+
+function fallbackFixture() {
+  const f = treasureFixture(), settings = treasureSettings();
+  Object.assign(f.protocol.Color, { BLUE: 3, PURPLE: 4 });
+  f.state.targets = [
+    { ...structuredClone(f.state.targets[1]), uid: 81, color: 4, reward: { asset: [{ id: '精铁', num: 10 }] } },
+    { ...structuredClone(f.state.targets[1]), uid: 82, color: 4, reward: { asset: [{ id: '徽章经验', num: 10 }] } },
+    { ...structuredClone(f.state.targets[1]), uid: 83, color: 3, reward: { asset: [{ id: 'GOLD', num: 10 }] } },
+  ];
+  Object.assign(settings.treasure, { fallbackEnabled: true, fallbackAfter: '00:00' });
+  return { ...f, settings };
+}
+
+async function fallbackPreview(f, options) {
+  const snapshot = await readTreasureLoot(f.client, f.protocol, f.config, f.player, { preferences: f.settings.treasure });
+  return planTreasureLoot(snapshot, f.config, f.settings, options);
 }
 
 try {
@@ -44,6 +65,196 @@ try {
     bad.treasure.followNames = ['甲']; bad.treasure.followPlayerIds = ['9e15']; assert.throws(() => validateSettings(bad), /完整的正整数/);
     bad.treasure.followPlayerIds = ['9007199254740995']; assert.equal(validateSettings(bad).treasure.followPlayerIds[0], '9007199254740995');
     bad.treasure.checkEverySeconds = 0; assert.throws(() => validateSettings(bad), /5–300/);
+  });
+
+  await check('单独开启追杀可在满奖、满出征和正耐久低于阈值时连续出击，仍服从舰队预留', async () => {
+    const f = treasureFixture(), s = treasureSettings(), usage = ledger();
+    Object.assign(s.treasure, { chase: true, chaseNames: ['同行者甲'], autoJoin: false, follow: false, qualities: [],
+      personalProgressLimit: 0, maxProgress: 1, rewardItems: ['其他奖励'], avoidNames: ['同行者甲'],
+      repeatAttack: false, autoRepair: false, dailyDispatchLimit: 1 });
+    Object.assign(f.state.targets[0], { color: 3, ownerGuildIdx: 8 });
+    f.state.defenders[71][0].guildIdx = f.state.ranks[71][0].guildIdx = 8;
+    f.state.fleets[1].durability = 1;
+    f.state.stats.todayRewardTimes = 3;
+    usage.confirm(usage.reserve({ treasureDispatches: 1 }));
+    const options = { reservedFleetIds: ['1远征船'] };
+    for (let i = 0; i < 2; i++) {
+      const result = await run(f, s, usage, options);
+      assert.deepEqual(result.results.map(entry => [entry.status, entry.step.mode, entry.step.buildingId, entry.step.targetUid]),
+        [['confirmed', 'chase', '2远征船', 71]]);
+      Object.assign(f.state.fleets[1], { state: 1, treasureLootUid: 0 });
+    }
+    assert.equal(usage.snapshot().counters.treasureDispatches, 3);
+    f.state.fleets[1].durability = 0;
+    assert.equal((await preview(f, s, options)).actions.length, 0);
+    f.state.fleets[1].durability = 1; f.state.fuel = 499;
+    assert.equal((await preview(f, s, options)).actions.length, 0);
+    f.state.fuel = 1000; f.state.fleets[1].state = 3;
+    assert.equal((await preview(f, s, options)).actions.length, 0);
+  });
+
+  await check('追杀按北京时间匹配多个时段、跨午夜和开闭边界，时段外沿用常规参战', async () => {
+    const f = treasureFixture(), s = treasureSettings();
+    const midnight = Math.floor((Date.now() / 1000 + 28800) / 86400) * 86400 - 28800;
+    const windows = ['22:00-02:00', '08:00-08:01'];
+    Object.assign(s.treasure, { chase: true, chaseNames: ['同行者甲'], fleetIds: ['1远征船'], chaseWindows: windows });
+    for (const [second, mode] of [[0, 'chase'], [7199, 'chase'], [7200, 'auto'], [28799, 'auto'],
+      [28800, 'chase'], [28860, 'auto'], [79199, 'auto'], [79200, 'chase']]) {
+      f.client.serverClockOffsetMs = (midnight + second) * 1000 - Date.now();
+      assert.equal((await preview(f, s)).actions[0]?.mode, mode, '北京时间零点后 ' + second + ' 秒');
+    }
+    assert.equal(nextDailyWindowStart(windows, midnight + 28799), midnight + 28800);
+    assert.equal(nextDailyWindowStart(windows, midnight + 80000), midnight + 86400 + 28800);
+    f.client.serverClockOffsetMs = (midnight + 28860) * 1000 - Date.now();
+    s.treasure.autoJoin = false;
+    const plan = await preview(f, s);
+    assert.deepEqual(plan.actions, []); assert.match(plan.notes.join(' '), /不在追杀时间范围/);
+    s.treasure.chaseWindows = ['12:00-12:00'];
+    assert.equal((await preview(f, s)).actions[0]?.mode, 'chase');
+  });
+
+  await check('巨轮参与时段包含开始、不含结束，跨午夜时追杀仍须命中自己的时段', async () => {
+    const f = treasureFixture(), s = treasureSettings();
+    Object.assign(s.treasure, { windows: ['22:00-02:00', '08:00-08:01'], chase: true,
+      chaseNames: ['同行者甲'], chaseWindows: ['23:00-03:00'], fleetIds: ['1远征船'] });
+    const midnight = Math.floor((Date.now() / 1000 + 28800) / 86400) * 86400 - 28800;
+    for (const [second, mode] of [[0, 'chase'], [7200, null], [28799, null], [28800, 'auto'],
+      [28860, null], [79199, null], [79200, 'auto'], [82800, 'chase']]) {
+      f.client.serverClockOffsetMs = (midnight + second) * 1000 - Date.now();
+      const plan = await preview(f, s);
+      assert.deepEqual(plan.actions.map(row => row.mode), mode ? [mode] : [], String(second));
+      if (!mode) assert.match(plan.notes[0], /巨轮参与时段/);
+    }
+    s.treasure.chase = false;
+    s.treasure.windows = ['12:00-12:00'];
+    assert.equal((await preview(f, s)).actions[0].mode, 'auto');
+  });
+
+  await check('跟随和中小货轮兜底均在参与时段内派遣，截止后不为目标派舰或维修', async () => {
+    for (const mode of ['follow', 'fallback']) {
+      const f = mode === 'follow' ? treasureFixture() : fallbackFixture(), s = f.settings ?? treasureSettings();
+      Object.assign(s.treasure, { windows: ['08:00-09:00'], fleetIds: ['1远征船'] });
+      if (mode === 'follow') Object.assign(s.treasure, { follow: true, followNames: ['同行者甲'] });
+      const start = Math.floor(Date.now() / 86400000) * 86400000;
+      f.client.serverClockOffsetMs = start - Date.now();
+      assert.equal((await preview(f, s)).actions[0].mode, mode);
+      f.client.serverClockOffsetMs = start + 3600000 - Date.now();
+      for (const durability of [100, 1]) {
+        f.state.fleets[0].durability = durability;
+        assert.deepEqual((await run(f, s)).results, []);
+      }
+      assert.deepEqual(f.client.writes, []);
+    }
+  });
+
+  await check('派舰预约后到达参与截止时间，取消未发送的派遣和汽油预留', async () => {
+    const f = treasureFixture(), s = treasureSettings(), usage = ledger();
+    Object.assign(s.treasure, { windows: ['08:00-08:01'], fleetIds: ['1远征船'] });
+    const start = Math.floor(Date.now() / 86400000) * 86400000;
+    f.client.serverClockOffsetMs = start - Date.now();
+    const reserve = usage.reserve;
+    usage.reserve = (...args) => {
+      const ticket = reserve(...args);
+      f.client.serverClockOffsetMs = start + 60000 - Date.now();
+      return ticket;
+    };
+    const outcome = await run(f, s, usage);
+    assert.match(outcome.results[0].reason, /巨轮参与时段/);
+    assert.deepEqual(f.client.writes, []);
+    assert.equal(usage.snapshot().counters.treasureDispatches ?? 0, 0);
+    assert.equal(usage.pendingCounters().treasurePetrol ?? 0, 0);
+  });
+
+  await check('派舰预约后到达追杀截止时间，撤销汽油与派遣次数的预留', async () => {
+    const f = treasureFixture(), s = treasureSettings(), usage = ledger();
+    Object.assign(s.treasure, { autoJoin: false, chase: true, chaseNames: ['同行者甲'], fleetIds: ['1远征船'], chaseWindows: ['08:00-09:00'] });
+    const todayUTC = Math.floor(Date.now() / 86400000) * 86400000;
+    f.client.serverClockOffsetMs = todayUTC - Date.now();
+    const reserve = usage.reserve;
+    usage.reserve = (...args) => {
+      const ticket = reserve(...args);
+      f.client.serverClockOffsetMs = todayUTC + 3600000 - Date.now();
+      return ticket;
+    };
+    const outcome = await run(f, s, usage);
+    assert.match(outcome.results[0].reason, /追杀时间范围/);
+    assert.deepEqual(f.client.writes, []);
+    assert.equal(usage.snapshot().counters.treasureDispatches ?? 0, 0);
+    assert.equal(usage.pendingCounters().treasurePetrol ?? 0, 0);
+  });
+
+  await check('追杀按名单优先级使用现场交战或有效去程，不追返航、NPC或历史排名', async () => {
+    const f = treasureFixture(), s = treasureSettings(), now = Math.floor(Date.now() / 1000);
+    Object.assign(s.treasure, { chase: true, chaseNames: ['对手乙', '同行者甲'], autoJoin: false, fleetIds: ['1远征船'] });
+    const other = { buildingId: '2远征船', state: 2, moveStartTs: now - 2, moveEndTs: now + 180, targetGridIdx: 500,
+      treasureLootUid: 72, owner: { playerId: '9007199254740997', nickname: '对手乙' } };
+    f.client.onRequest = name => name === 'WorldInfoRequest' ? { fleets: [other] } : undefined;
+    const chosen = async () => (await preview(f, s)).actions.map(a => [a.chaseName, a.targetUid]);
+    assert.deepEqual(await chosen(), [['对手乙', 72]]);
+    other.targetCityId = 1;
+    assert.deepEqual(await chosen(), [['同行者甲', 71]]);
+    Object.assign(f.state.targets[0], { ownerGuildIdx: 0, ownerFleetNum: 0 });
+    f.state.defenders[71] = [];
+    assert.deepEqual(await chosen(), []);
+    f.state.targets[1].battlePoint = { leftFighter: { name: '对手乙', guildIdx: 8, isNpc: true } };
+    assert.deepEqual(await chosen(), []);
+    f.state.targets[1].battlePoint.leftFighter.isNpc = false;
+    assert.deepEqual(await chosen(), [['对手乙', 72]]);
+    // 现场对手可以直接按完整昵称识别，正常策略仍要求奖励和进度可读。
+    delete f.state.targets[1].reward;
+    f.client.onRequest = name => { if (['TreasureLootStatsRequest', 'TreasureLootRankRequest'].includes(name)) throw Error('数据暂未同步'); };
+    assert.deepEqual(await chosen(), [['对手乙', 72]]);
+  });
+
+  await check('角色 ID 优先追杀同名出发者，守军改名后复核同一 ID 并实际派遣', async () => {
+    const f = treasureFixture(), s = treasureSettings(), id = f.state.ranks[71][0].playerId;
+    Object.assign(s.treasure, { autoJoin: false, chase: true, chasePlayerIds: [id], fleetIds: ['1远征船'] });
+    const now = Math.floor(Date.now() / 1000);
+    const fleet = { state: 2, buildingId: '1远征船', moveStartTs: now - 5, moveEndTs: now + 180, targetGridIdx: 500, treasureLootUid: 72 };
+    f.state.ranks[71] = [];
+    f.client.onRequest = name => name === 'WorldInfoRequest' ? { fleets: [
+      { ...fleet, owner: { playerId: '9007199254740994', nickname: '新名' }, targetGridIdx: 400, treasureLootUid: 71 },
+      { ...fleet, owner: { playerId: id, nickname: '新名' } },
+    ] } : undefined;
+    assert.deepEqual((await preview(f, s)).actions.map(step => [step.targetUid, step.chasePlayerId]), [[72, id]]);
+    f.client.emit('close');
+    f.state.ranks[71] = [{ playerId: id, nickname: '同行者甲', guildIdx: 7 }];
+    let reads = 0;
+    f.client.onRequest = name => {
+      if (name === 'TreasureLootListRequest' && ++reads === 2) f.state.defenders[71][0].name = f.state.ranks[71][0].nickname = '改名后的船长';
+    };
+    const outcome = await run(f, s);
+    assert.deepEqual(outcome.results.map(row => [row.status, row.step.chaseName, row.step.chasePlayerId]), [['confirmed', '改名后的船长', id]]);
+  });
+  await check('ID 追杀遇到身份冲突、接用旧昵称的其他角色或仅剩历史排名时跳过', async () => {
+    const f = treasureFixture(), s = treasureSettings(), row = f.state.ranks[71][0];
+    Object.assign(s.treasure, { autoJoin: false, chase: true, chasePlayerIds: [row.playerId], fleetIds: ['1远征船'] });
+    f.state.ranks[71].push({ ...row, playerId: '9007199254740994' });
+    assert.deepEqual((await preview(f, s)).actions, []);
+    f.state.ranks[71].shift();
+    assert.deepEqual((await preview(f, s)).actions, []);
+    f.state.ranks[71] = [row]; f.state.defenders[71] = []; f.state.targets[0].ownerFleetNum = 0;
+    assert.deepEqual((await preview(f, s)).actions, []);
+    f.state.targets[0].battlePoint = { rightFighter: { name: row.nickname, guildIdx: 7 } };
+    assert.equal((await preview(f, s)).actions[0].chasePlayerId, row.playerId);
+  });
+  await check('追杀优先于常规目标，复核发现离开时取消原计划，后续恢复常规策略', async () => {
+    const f = treasureFixture(), s = treasureSettings();
+    Object.assign(s.treasure, { chase: true, chaseNames: ['同行者甲'], fleetIds: ['1远征船'] });
+    assert.equal((await preview(f, s)).actions[0].mode, 'chase');
+    let reads = 0;
+    f.client.onRequest = name => {
+      if (name === 'TreasureLootListRequest' && ++reads === 2) {
+        f.state.defenders[71] = [];
+        f.state.targets[0].ownerFleetNum = 0;
+      }
+    };
+    const outcome = await run(f, s);
+    assert.equal(outcome.results[0].skipped, true);
+    assert.equal(f.client.writes.length, 0);
+    assert.equal((await preview(f, s)).actions[0].mode, 'auto');
+    s.treasure.autoJoin = false;
+    assert.deepEqual((await preview(f, s)).actions, []);
   });
 
   await check('真实客户端协议可精确编解码巨轮排名ID与派遣字段', () => {
@@ -139,6 +350,244 @@ try {
     s.treasure.fleetIds = []; assert.equal((await preview(f, s)).actions.length, 0);
   });
 
+  await check('兜底按北京时间到点启用，默认关闭且午夜重新等待', async () => {
+    const f = fallbackFixture(); f.settings.treasure.fallbackAfter = '21:00';
+    const day = Math.floor((Date.now() / 1000 + 28800) / 86400) * 86400 - 28800;
+    for (const [minute, count] of [[1259, 0], [1260, 2], [1439, 2], [1440, 0]]) {
+      f.client.serverClockOffsetMs = (day + minute * 60) * 1000 - Date.now();
+      assert.equal((await fallbackPreview(f)).actions.length, count);
+    }
+    f.settings.treasure.fallbackAfter = '00:00'; f.settings.treasure.fallbackEnabled = false;
+    assert.equal((await fallbackPreview(f)).actions.length, 0);
+    assert.equal(f.client.writes.length, 0);
+  });
+
+  await check('中小船与各自奖励按用户顺序匹配，万吨继续优先', async () => {
+    const f = fallbackFixture(), p = f.settings.treasure;
+    p.fallbackMediumRewardPriority = ['徽章经验', '精铁'];
+    assert.deepEqual((await fallbackPreview(f)).actions.map(a => a.targetUid), [82, 81]);
+    p.fallbackQualities = ['BLUE', 'PURPLE'];
+    assert.deepEqual((await fallbackPreview(f)).actions.map(a => a.targetUid), [83, 82]);
+    p.fallbackSmallRewardPriority = ['不存在的奖励']; p.fallbackMediumRewardPriority = ['精铁'];
+    assert.deepEqual((await fallbackPreview(f)).actions.map(a => a.targetUid), [81]);
+    f.state.targets.push({ ...structuredClone(f.state.targets[0]), uid: 90, color: 5 });
+    assert.deepEqual((await fallbackPreview(f)).actions.map(a => a.targetUid), [90, 90]);
+    p.repeatAttack = false;
+    const keys = { [treasureDispatchKey(f.player.worldId, 90, '1远征船')]: { confirmed: true, details: { kind: 'treasureDispatch', buildingId: '1远征船', uid: 90 } } };
+    assert.deepEqual((await fallbackPreview(f, { keys })).actions.map(a => a.targetUid), [81, 90]);
+  });
+
+  for (const [quality, field, mode] of [
+    ['ORANGE', 'rewardItems', 'auto'],
+    ['PURPLE', 'fallbackMediumRewardPriority', 'fallback'],
+    ['BLUE', 'fallbackSmallRewardPriority', 'fallback'],
+  ]) {
+    await check(quality + ' 货轮按全部命中或至少命中筛选，发送前复核门槛', async () => {
+      const f = fallbackFixture(), p = f.settings.treasure, target = f.state.targets[0];
+      f.state.targets = [target];
+      target.color = f.protocol.Color[quality];
+      p.fleetIds = ['1远征船'];
+      const prefix = { ORANGE: 'reward', PURPLE: 'fallbackMediumReward', BLUE: 'fallbackSmallReward' }[quality];
+      const matchMode = prefix + 'MatchMode', minHits = prefix + 'MinHits';
+      p[field] = ['精铁', 'GOLD', '徽章经验'];
+      target.reward.asset = [{ id: '精铁', num: 10 }, { id: '精铁', num: 1 }, { id: 'GOLD', num: 2 }];
+      p[matchMode] = 'all';
+      assert.equal((await fallbackPreview(f)).actions.length, 0);
+      target.reward.asset.push({ id: '徽章经验', num: 1 });
+      assert.equal((await fallbackPreview(f)).actions[0]?.mode, mode);
+      target.reward.asset.pop();
+      p[matchMode] = 'multiple';
+      p[minHits] = 3;
+      assert.equal((await fallbackPreview(f)).actions.length, 0);
+      p[minHits] = 2;
+      assert.equal((await fallbackPreview(f)).actions[0]?.mode, mode);
+      f.client.onRequest = name => { if (name === 'WorldInfoRequest') p[minHits] = 3; };
+      await run(f, f.settings);
+      assert.deepEqual(f.client.writes, []);
+      p[field] = [];
+      assert.equal((await fallbackPreview(f)).actions[0]?.mode, mode);
+    });
+    await check(quality + ' 货轮多选奖励命中任一项即可派遣，发送前按最新奖励复核', async () => {
+      const f = fallbackFixture(), target = f.state.targets[0];
+      target.color = f.protocol.Color[quality];
+      f.state.targets = [target];
+      f.settings.treasure.fleetIds = ['1远征船'];
+      f.settings.treasure[field] = ['徽章经验', '精铁'];
+      const reward = target.reward.asset[0];
+
+      reward.id = 'GOLD';
+      const unmatched = await fallbackPreview(f);
+      assert.equal(unmatched.actions.length, 0);
+      assert.match(unmatched.targets[0].reason, mode === 'fallback' ? /未命中任一兜底目标奖励/ : /未命中任一普通目标奖励/);
+      reward.id = '精铁';
+      assert.deepEqual((await fallbackPreview(f)).actions.map(a => [a.targetUid, a.mode]), [[target.uid, mode]]);
+      f.client.onRequest = name => { if (name === 'WorldInfoRequest') reward.id = 'GOLD'; };
+      const skipped = await run(f, f.settings);
+      assert.equal(skipped.results[0]?.skipped, true);
+      assert.deepEqual(f.client.writes, []);
+
+      reward.id = '徽章经验';
+      f.client.onRequest = name => { if (name === 'WorldInfoRequest') reward.id = '精铁'; };
+      const dispatched = await run(f, f.settings);
+      assert.equal(dispatched.results[0]?.status, 'confirmed');
+      assert.equal(dispatched.results[0].step.mode, mode);
+      assert.deepEqual(f.client.writes.map(row => row.body.uid), [target.uid]);
+    });
+  }
+
+  await check('普通类型留空且跟随无目标时仍按独立兜底类型和奖励派遣', async () => {
+    const f = fallbackFixture();
+    Object.assign(f.settings.treasure, { follow: true, autoJoin: false, followNames: ['未出现的盟友'], qualities: [], rewardItems: ['橙装材料自选包'], fallbackMediumRewardPriority: ['精铁'] });
+    const result = await run(f, f.settings);
+    assert.deepEqual(f.client.writes.map(a => a.body.uid), [81, 83]);
+    assert(result.results.every(r => r.step.mode === 'fallback' && r.status === 'confirmed'));
+    assert.match(result.results[0].step.label, /中型货轮/);
+    assert.match(result.results[1].step.label, /小型货轮/);
+  });
+
+  await check('普通参与勾选中小货轮时，兜底时间和名额只约束兜底', async () => {
+    const f = fallbackFixture(), p = f.settings.treasure;
+    Object.assign(p, { qualities: ['PURPLE', 'BLUE'], participationMode: 'always', fallbackTargetRewards: 1 });
+    f.state.stats.todayRewardTimes = 3;
+    let plan = await fallbackPreview(f);
+    assert.equal(plan.actions.length, 2);
+    assert(plan.actions.every(action => action.mode === 'auto'));
+    f.state.stats.todayRewardTimes = 0; p.rewardItems = ['GOLD'];
+    plan = await fallbackPreview(f);
+    assert.deepEqual(plan.actions.map(action => action.targetUid), [83, 83]);
+    assert(plan.actions.every(action => action.mode === 'auto'));
+    p.rewardItems = ['未出现的奖励'];
+    plan = await fallbackPreview(f);
+    assert.equal(plan.actions.length, 1);
+    assert.equal(plan.actions[0].mode, 'fallback');
+  });
+
+  await check('兜底奖励排序复用垃圾袋任意品质匹配，并受硅矿未知汽油约束', async () => {
+    const f = fallbackFixture();
+    f.config.tables.TreasureLootCfg.data.find(type => type.quality === 'PURPLE').rewardLib = [2005];
+    f.config.tables.TreasureLootRewardCfg = { data: [{ libId: 2005, reward: ['史诗补给材料', 2] }] };
+    f.config.tables.ItemCfg = { data: [{ id: '展示补给材料' }, { id: '史诗补给材料', type: '补给材料' }] };
+    f.state.targets[1].reward.asset = [{ id: '史诗补给材料', num: 2 }];
+    f.settings.treasure.fallbackMediumRewardPriority = ['展示补给材料', '精铁'];
+    assert.deepEqual((await fallbackPreview(f)).actions.map(action => action.targetUid), [82, 81]);
+    const usage = ledger(); usage.reserve({ siliconPetrol: f.state.fuel }, {}, {}, { uniqueKey: 'silicon-pending' });
+    await run(f, f.settings, usage);
+    assert.equal(f.client.writes.length, 0);
+  });
+
+  await check('兜底按服务端已领奖次数补足，包含在途和未知结果且满额即停', async () => {
+    const f = fallbackFixture(); f.state.stats.todayRewardTimes = 2;
+    assert.equal((await fallbackPreview(f)).actions.length, 1);
+    f.settings.treasure.participationMode = 'always'; f.state.stats.todayRewardTimes = 3;
+    assert.equal((await fallbackPreview(f)).actions.length, 0);
+    f.state.stats.todayRewardTimes = 0; f.settings.treasure.fallbackTargetRewards = 1;
+    assert.equal((await fallbackPreview(f)).actions.length, 1);
+    f.state.fleets[2].treasureLootUid = 83; f.state.fleets[2].state = 2;
+    assert.equal((await fallbackPreview(f)).actions.length, 0);
+    f.state.fleets[2].treasureLootUid = 0; f.state.fleets[2].state = 1;
+    const keys = { [treasureDispatchKey(f.player.worldId, 83, '3远征船')]: { confirmed: false, details: { kind: 'treasureDispatch', buildingId: '3远征船', uid: '83' } } };
+    assert.equal((await fallbackPreview(f, { keys })).actions.length, 0);
+    f.settings.treasure.fallbackTargetRewards = 100; f.settings.treasure.fleetIds.push('3远征船');
+    assert.equal((await fallbackPreview(f)).actions.length, 3);
+    f.state.stats.todayRewardTimes = 2;
+    assert.equal((await fallbackPreview(f)).actions.length, 1);
+  });
+
+  await check('兜底遵守避战、外盟、个人进度、整体进度、汽油和派遣限制', async () => {
+    for (const condition of ['avoid', 'hostile', 'personal', 'progress', 'fuel', 'limit', 'quota', 'unknown', 'busy']) {
+      const f = fallbackFixture(); f.state.targets = [f.state.targets[0]];
+      const target = f.state.targets[0], p = f.settings.treasure;
+      p.fleetIds = ['1远征船'];
+      const options = {};
+      if (condition === 'avoid' || condition === 'hostile') {
+        target.ownerGuildIdx = condition === 'hostile' ? 8 : 7; target.ownerFleetNum = 1;
+        f.state.defenders[81] = [{ name: '避战玩家', guildIdx: target.ownerGuildIdx, isNpc: false }];
+        if (condition === 'avoid') p.avoidNames = ['避战玩家'];
+      }
+      if (condition === 'personal') f.state.ranks[81] = [{ playerId: f.player.playerId, nickname: f.player.nickname, guildIdx: 7, progress: 20 }];
+      if (condition === 'progress') target.progress = 90;
+      if (condition === 'fuel') f.state.fuel = 499;
+      if (condition === 'limit') { p.dailyDispatchLimit = 1; options.usage = { counters: { treasureDispatches: 1 } }; }
+      if (condition === 'quota') f.state.stats.todayRewardTimes = null;
+      if (condition === 'unknown') f.client.onRequest = name => name === 'TreasureLootRankRequest' ? {} : undefined;
+      if (condition === 'busy') f.state.fleets[0].state = 3;
+      assert.equal((await fallbackPreview(f, options)).actions.length, 0, condition);
+    }
+  });
+
+  await check('兜底发送前重查目标次数、设置和万吨优先条件', async () => {
+    for (const change of ['quota', 'off', 'orange', 'priority']) {
+      const f = fallbackFixture(); f.settings.treasure.fleetIds = ['1远征船'];
+      f.client.onRequest = name => {
+        if (name !== 'WorldInfoRequest') return;
+        if (change === 'quota') f.state.stats.todayRewardTimes = 3;
+        if (change === 'off') f.settings.treasure.fallbackEnabled = false;
+        if (change === 'orange') f.state.targets.push({ ...structuredClone(f.state.targets[0]), uid: 90, color: 5 });
+        if (change === 'priority') f.settings.treasure.fallbackQualities = ['BLUE', 'PURPLE'];
+      };
+      await run(f, f.settings);
+      assert.equal(f.client.writes.length, 0, change);
+    }
+  });
+
+  await check('兜底沿用真实协议的维修循环，满额后停止备战维修', async () => {
+    const f = treasureCycleFixture(), s = treasureCycleSettings(), usage = ledger();
+    Object.assign(s.treasure, { fallbackEnabled: true, fallbackAfter: '00:00' });
+    assert.equal(f.protocol.Color.PURPLE, 4); assert.equal(f.protocol.Color.BLUE, 3);
+    f.state.targets[0].color = f.protocol.Color.PURPLE;
+    f.state.fleets[0].durability = 1500;
+    const first = await run(f, s, usage);
+    assert.equal(first.results[0].step.kind, 'treasureRepair');
+    assert.equal(first.results[0].step.mode, 'fallback');
+    f.finishRepair('1远征船');
+    await run(f, s, usage);
+    assert.deepEqual(f.client.writes.map(row => row.name), ['RepairFleetRequest', 'TreasureLootSendFleetsRequest']);
+    f.returnFromTreasure('1远征船', 1500); f.state.stats.todayRewardTimes = 3;
+    await run(f, s, usage);
+    assert.equal(f.client.writes.length, 2);
+  });
+
+  await check('兜底未知派遣重启防重，整轮挂机与地图预览使用同一规则', async () => {
+    const f = fallbackFixture(), file = path.join(directory, 'fallback-unknown.json');
+    f.settings.treasure.fallbackTargetRewards = 1;
+    f.client.onSend = async () => ({});
+    const first = await run(f, f.settings, ledger({ file }));
+    assert.equal(first.results[0].status, 'unknown');
+    await run(f, f.settings, ledger({ file }));
+    assert.equal(f.client.writes.length, 1);
+    const g = fallbackFixture(), usage = ledger();
+    const view = await readWorldTarget(g.client, g.protocol, g.config, g.player, g.settings, usage, { layer: 'treasure', key: 'treasure-81' });
+    assert.equal(view.actions[0].mode, 'fallback'); assert.match(view.targets[0].label, /中型/);
+    assert.equal(g.client.writes.length, 0);
+    await runLoop(g.client, g.protocol, { config: g.config, player: g.player, rounds: 1, everyMs: 1, allowMutate: true,
+      getSettings: () => g.settings, usageLedger: usage, isEnabled: () => false });
+    assert.deepEqual(g.client.writes.map(row => row.body.uid), [81, 82]);
+  });
+
+  await check('旧首杀已归队记录保留战果防重同时恢复巨轮派遣', async () => {
+    const f = treasureFixture(), s = treasureSettings(), usage = ledger();
+    s.treasure.fleetIds = ['1远征船'];
+    const key = 'pirate-first:' + f.player.worldId + ':1:1:99';
+    const ticket = usage.reserve({ piratePetrol: 300 }, {}, {}, { uniqueKey: key,
+      details: { kind: 'pirateFirst', buildingId: '1远征船', outcome: 'started', sentAt: Math.floor(Date.now() / 1000) - 60 } });
+    usage.confirm(ticket);
+    await run(f, s, usage);
+    assert.equal(f.client.writes.length, 1);
+    assert.equal(usage.keyRecords()[key].details.active, false);
+    assert.equal(usage.keyRecords()[key].details.outcome, 'started');
+    assert.equal(usage.snapshot().counters.piratePetrol, 300);
+  });
+
+  await check('前一舰队被首杀预留时继续派遣其他空闲舰队，诊断监听异常不影响任务', async () => {
+    const f = treasureFixture(), s = treasureSettings();
+    f.client.on('diagnostic', () => { throw new Error('日志监听器异常'); });
+    await run(f, s, ledger(), { canUseFleet: id => id !== '1远征船' });
+    assert.deepEqual(f.client.writes.map(row => row.body.fleetBuildingIds), [['2远征船']]);
+    const fallback = fallbackFixture(); fallback.state.stats.todayRewardTimes = 2;
+    await run(fallback, fallback.settings, ledger(), { canUseFleet: id => id !== '1远征船' });
+    assert.deepEqual(fallback.client.writes.map(row => row.body.fleetBuildingIds), [['2远征船']]);
+  });
+
   await check('跟随当前占领者，精确ID优先且不跟历史排名、同名歧义或自己', async () => {
     const f = treasureFixture(), s = treasureSettings(); Object.assign(s.treasure, { autoJoin: false, follow: true, followPlayerIds: ['9007199254740995'] });
     let p = await preview(f, s); assert.equal(p.actions[0].mode, 'follow'); assert.equal(p.actions[0].body.uid, 71);
@@ -230,16 +679,27 @@ try {
     const f = treasureFixture(), s = treasureSettings(); f.state.targets = [];
     f.state.fleets.forEach(fleet => { fleet.autoFight = { isOn: true }; });
     const plan = await preview(f, s);
-    assert.equal(plan.actions.length, 0); assert.deepEqual(plan.notes, ['当前没有可读取的万吨货轮']);
+    assert.equal(plan.actions.length, 0); assert.deepEqual(plan.notes, ['当前没有所选类型的货轮，保持等待']);
     assert(plan.fleets.every(fleet => fleet.state === '空闲' && !fleet.reason));
   });
 
-  await check('汽油共同预算、每日次数和游戏领奖上限同时限制计划', async () => {
+  await check('实际汽油库存、每日次数和游戏领奖上限限制计划', async () => {
     const f = treasureFixture(), s = treasureSettings(); f.state.fuel = 1100; s.treasure.petrolReserve = 600;
-    assert.equal((await preview(f, s)).actions.length, 1);
+    assert.equal((await preview(f, s)).actions.length, 2);
+    f.state.fuel = 999; assert.equal((await preview(f, s)).actions.length, 1);
     s.treasure.petrolReserve = 0; s.treasure.dailyDispatchLimit = 2;
     assert.equal((await preview(f, s, { usage: { counters: { treasureDispatches: 1 } } })).actions.length, 1);
     f.state.stats.todayRewardTimes = 3; assert.equal((await preview(f, s)).actions.length, 0);
+  });
+
+  await check('完整挂机链路单开追杀只派往对手所在的货轮', async () => {
+    const f = treasureFixture(), s = treasureSettings(), usage = ledger();
+    Object.assign(s.treasure, { autoJoin: false, chase: true, chaseNames: ['同行者甲'], fleetIds: ['1远征船'], qualities: [] });
+    const flags = nativeTaskValues(s, {});
+    await runLoop(f.client, f.protocol, { config: f.config, player: f.player, rounds: 1, allowMutate: true,
+      getSettings: () => s, usageLedger: usage, isEnabled: key => flags[key] === true });
+    assert.deepEqual(f.client.writes.map(row => row.body), [{ uid: 71, fleetBuildingIds: ['1远征船'] }]);
+    assert.equal(usage.keyRecords()[treasureDispatchKey(f.player.worldId, 71, '1远征船')].details.chaseName, '同行者甲');
   });
 
   await check('完整挂机链路可独立运行巨轮，出征后以舰队目标确认', async () => {
@@ -258,6 +718,24 @@ try {
       f.client.onRequest = name => { if (name === 'WorldInfoRequest') { if (kind === 'gone') f.state.targets = []; if (kind === 'left') { f.state.defenders[71] = []; f.state.targets[0].ownerFleetNum = 0; } if (kind === 'guild') f.player.guildId = '9007199254741008'; } };
       await run(f, s); assert.equal(f.client.writes.length, 0, kind);
     }
+  });
+
+  await check('参与时段短于轮询间隔，挂机仍在开始分钟派遣', async () => {
+    const originalNow = Date.now, start = Date.UTC(2026, 10, 20, 0, 16, 50);
+    let clock = start;
+    Date.now = () => clock;
+    try {
+      const f = treasureFixture(), s = treasureSettings(), usage = ledger(), stop = { aborted: false };
+      Object.assign(s.treasure, { windows: ['08:17-08:18'], autoRepair: false, checkEverySeconds: 300, fleetIds: ['1远征船'] });
+      const flags = nativeTaskValues(s, {}), sentAt = [];
+      f.client.onSend = (_, body) => {
+        sentAt.push(clock - start); Object.assign(f.state.fleets[0], { state: 2, treasureLootUid: body.uid }); stop.aborted = true;
+      };
+      await runLoop(f.client, f.protocol, { config: f.config, player: f.player, rounds: 2, everyMs: 300000, allowMutate: true,
+        stop, getSettings: () => s, usageLedger: usage, isEnabled: key => flags[key] === true,
+        sleep: async ms => { clock += ms; assert(clock <= start + 60000, '错过了参与时段'); } });
+      assert.deepEqual(sentAt, [10000]);
+    } finally { Date.now = originalNow; }
   });
 
   await check('轮间按巨轮间隔检查，暂停后不再继续派遣', async () => {
@@ -329,7 +807,7 @@ try {
     const file = path.join(directory, 'unknown-midnight.json');
     let usage = createUsageLedger('测试账号', { file, now: () => now });
     const ticket = usage.reserve({ treasureDispatches: 1, treasurePetrol: 500 }, {}, {}, { uniqueKey: 'treasure:1001001:71:1' });
-    const f = treasureFixture(), s = treasureSettings(); f.state.fuel = 1000; s.treasure.petrolReserve = 500;
+    const f = treasureFixture(), s = treasureSettings(); f.state.fuel = 500; s.treasure.petrolReserve = 500;
     const checkPlan = () => preview(f, s, { usage: usage.snapshot(), keys: usage.keyRecords(), pendingFuel: usage.pendingCounters().treasurePetrol ?? 0 });
     assert.equal((await checkPlan()).actions.length, 0);
     now += 2000; usage = createUsageLedger('测试账号', { file, now: () => now });
@@ -363,13 +841,14 @@ try {
   });
 
   await check('真实库存暂未回写时，同轮预算仍保留已派出舰队的费用', async () => {
-    const f = treasureFixture(); let s = treasureSettings(); f.state.fuel = 1000;
+    const f = treasureFixture(), usage = ledger(); let s = treasureSettings(); f.state.fuel = 1000;
     f.client.onSend = (_, body) => {
       f.state.fleets.find(row => row.buildingId === body.fleetBuildingIds[0]).treasureLootUid = body.uid;
-      s = structuredClone(s); s.treasure.petrolReserve = 400;
+      s = structuredClone(s); usage.reserve({ radarPetrol: 1 });
       return {};
     };
-    await run(f, s, ledger(), { getSettings: () => s }); assert.equal(f.client.writes.length, 1);
+    await run(f, s, usage, { getSettings: () => s }); assert.equal(f.client.writes.length, 1);
+    assert.equal(usage.confirmedCounters().treasurePetrol, 500); assert.equal(usage.pendingCounters().radarPetrol, 1);
   });
 
   await check('世界配置预览与保存不出征，按账号隔离并兼容原接口', async () => {
@@ -382,15 +861,28 @@ try {
     try {
       const original = fs.readFileSync(path.join(directory, 'accounts.json'));
       const initial = (await api('巨轮甲', '/api/settings')).body;
-      const s = initial.settings; Object.assign(s.treasure, { enabled: true, follow: true, followNames: ['同行者甲'], fleetIds: ['1远征船'], minDurabilityPercent: 80 });
+      const s = initial.settings; Object.assign(s.treasure, { enabled: true, follow: true, followMode: 'eachTime', repeatAttack: true, followNames: ['同行者甲'], fleetIds: ['1远征船'], minDurabilityPercent: 80 });
       const saved = await api('巨轮甲', '/api/settings', { settings: s, revision: initial.revision, baseRevision: initial.baseRevision }); assert.equal(saved.status, 200);
+      assert.equal((await api('巨轮甲', '/api/settings')).body.settings.treasure.followMode, 'eachTime');
       assert.equal((await api('巨轮乙', '/api/settings')).body.settings.treasure.enabled, false);
+      assert.equal((await api('巨轮乙', '/api/settings')).body.settings.treasure.followMode, 'trigger');
       const f = treasureFixture(), session = app.sessions.get('巨轮甲'); session.client = f.client; session.player = f.player; session.paused = false;
       const response = await api('巨轮甲', '/api/settings/preview', { settings: s, category: 'world' });
       assert.equal(response.status, 200); assert.equal(response.body.scopeLabel, '万吨巨轮'); assert.equal(response.body.actions[0].kind, 'treasureDispatch');
       assert.deepEqual(f.client.writes, []); assert.equal(session.loop.running, false);
-      assert.deepEqual(fs.readFileSync(path.join(directory, 'accounts.json')), original);
+      const expectedAccounts = JSON.parse(original);
+      expectedAccounts.accounts.find(account => account.id === '巨轮甲').automation.settingsConfigured = true;
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(directory, 'accounts.json'))), expectedAccounts,
+        '保存仅登记本账号已配置，不修改凭据、其他账号或挂机开关');
       assert.deepEqual(Object.keys(exportAutomationSettings(s)), ['format', 'version', 'settings']);
+      Object.assign(s.treasure, { fallbackEnabled: true, fallbackAfter: '00:00', fallbackTargetRewards: 1, fleetIds: ['1远征船', '2远征船'] });
+      f.state.targets = [{ ...f.state.targets[1], color: 4 }];
+      reserveDispatch(f.client, 'pirateHunt', ['1远征船']);
+      const fallback = await api('巨轮甲', '/api/settings/preview', { settings: s, category: 'world' });
+      assert.equal(fallback.status, 200);
+      assert.equal(fallback.body.actions.length, 1);
+      assert.match(fallback.body.actions[0].label, /远征舰队 2 队兜底参加中型货轮/);
+      assert.deepEqual(f.client.writes, []);
       session.paused = true;
       assert.equal((await api('巨轮甲', '/api/settings/preview', { settings: s, category: 'world' })).status, 400);
     } finally { await app.close(); }

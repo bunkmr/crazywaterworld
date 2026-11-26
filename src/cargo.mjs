@@ -1,30 +1,34 @@
 import { readWeekOrder } from './activities.mjs';
 import { displayMaterial } from './config.mjs';
+import { linkOperationResult } from './operation-log.mjs';
 import { normalize } from './worlds.mjs';
 import { SPEED_UP_ITEM, SPEED_UP_ITEM_TYPE } from './world.mjs';
 
-export async function serviceCargo(client, config, { enabled, log, testSpeedUp = false, getSettings, ledger, beforeAction, afterAction, cancelAction, dryRun = false }) {
+export async function serviceCargo(client, config, { enabled, log, testSpeedUp = false, getSettings, ledger, beforeAction, afterAction, cancelAction, dryRun = false, cargoLoadLimits }) {
   const active = () => {
     const current = getSettings?.();
     return enabled() && (!current || (current.loop.world && current.cargo.enabled));
   };
-  const perform = async (action, send) => {
-    let ticket = null, prepared = false, dispatched = false;
+  const perform = async (action, send, verify) => {
+    let ticket = null, prepared = false, dispatched = false, writePending = false;
     try {
       ticket = await beforeAction?.(action); prepared = true;
       if (!active()) {
         await cancelAction?.(action, ticket, { notSent: true });
         return null;
       }
-      dispatched = true;
-      const outcome = await send();
+      dispatched = writePending = true;
+      const reply = await send();
+      writePending = false;
+      const outcome = await verify(reply);
       await afterAction?.(action, ticket, outcome);
-      return outcome;
+      return linkOperationResult(outcome, ticket);
     } catch (error) {
-      if (prepared && (!dispatched || error.prompt && error.request === action.request)) {
-        await cancelAction?.(action, ticket, { notSent: !dispatched, error });
+      const notSent = !dispatched || (writePending && error.notSent === true);
+      if (prepared) {
+        await cancelAction?.(action, ticket, { notSent, error });
       }
-      throw error;
+      throw linkOperationResult(error, ticket);
     }
   };
   const ships = async () => normalize(await client.request('CargoShipsRequest', {})).ship ?? [];
@@ -50,6 +54,7 @@ export async function serviceCargo(client, config, { enabled, log, testSpeedUp =
         ]);
         available = new Map((inventory.items ?? []).map(item => [item.itemId, Number(item.num)]));
         if (!order.finished) for (const [id, num] of order.needed) available.set(id, (available.get(id) ?? 0) - num);
+        for (const [id, limit] of cargoLoadLimits ?? []) available.set(id, Math.min(available.get(id) ?? 0, limit));
       }
       const slots = [], labels = [];
       for (const [i, slot] of (state.orderItem ?? []).entries()) {
@@ -63,14 +68,13 @@ export async function serviceCargo(client, config, { enabled, log, testSpeedUp =
         const action = { kind: 'cargoLoad', scope: 'base', setting: 'cargo.enabled', request: 'FillCargoShipRequest', body: { shipIndex: index, cargoIndex: slots },
           costs: slots.map(slot => ({ id: state.orderItem[slot - 1].asset.id, num: Number(state.orderItem[slot - 1].asset.num) })), counters: { cargoLoads: 1 }, label: label + '装货' };
         if (dryRun) { plannedLoads++; log(action.label + '：' + labels.join('、'), { planned: true, action: { ...action, label: action.label + '：' + labels.join('、') } }); continue; }
-        const outcome = await perform(action, async () => {
-          const reply = await client.request(action.request, action.body);
+        const outcome = await perform(action, () => client.request(action.request, action.body), async reply => {
           state = (await ships()).find(s => s.index === index);
           if (pref && (!state || ((state.status ?? 0) === 0 && slots.some(slot => !state.orderItem?.[slot - 1]?.filled)))) throw new Error('服务器尚未确认本批装货，额度暂时保留');
           return { ok: true, body: reply };
         });
         if (!outcome) break;
-        log(label + '交货：' + labels.join('、'));
+        log(label + '交货：' + labels.join('、'), { operationId: outcome.operationId });
       }
     }
     if (state?.status === 1 && testSpeedUp && !speedUsed && active()) {
@@ -81,13 +85,12 @@ export async function serviceCargo(client, config, { enabled, log, testSpeedUp =
         const action = { kind: 'cargoSpeed', scope: 'base', setting: 'cargo.enabled', request: 'SpeedUpShipRequest',
           body: { index, speedUp: { type: SPEED_UP_ITEM_TYPE, useNum: 1 } }, costs: [{ id: SPEED_UP_ITEM, num: 1 }], label: label + '加速' };
         if (dryRun) { log(action.label, { planned: true, action }); continue; }
-        const outcome = await perform(action, async () => {
-          await client.sendWatch(action.request, action.body);
+        const outcome = await perform(action, () => client.sendWatch(action.request, action.body), async () => {
           state = (await ships()).find(s => s.index === index);
           return { ok: true, sent: true };
         });
         if (!outcome) break;
-        log(label + '测试加速 1 次，' + (state?.status === 2 ? '已到港' : '当前仍在运输'));
+        log(label + '测试加速 1 次，' + (state?.status === 2 ? '已到港' : '当前仍在运输'), { operationId: outcome.operationId });
       }
     }
     if (state?.status === 2 && active()) {

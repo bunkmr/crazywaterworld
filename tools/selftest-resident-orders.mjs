@@ -24,11 +24,13 @@ function mock() {
       this.calls.push(name);
       switch (name) {
         case 'OnWaterRequest': return { workerOrder: this.onWater, building: this.buildings };
-        case 'AllItemRequest': return this.itemReply ?? { items: [{ itemId: '烤鱼', num: this.stock }, ...this.otherStock] };
+        case 'AllItemRequest':
+          if (this.itemReply instanceof Error) throw this.itemReply;
+          return this.itemReply ?? { items: [{ itemId: '烤鱼', num: this.stock }, ...this.otherStock] };
         case 'AllResourceRequest': return { list: [] };
         case 'WeekInfoRequest': return { activityTime: this.weekly === 0 ? [] : [{ type: 5, period: 1001, startTime: now - 60, endTime: now + 3600 }] };
         case 'WeekOrderInfoRequest':
-          if (this.weekly == null) throw Error('周订单读取失败');
+          if (this.weekly == null) throw Error('商人订单读取失败');
           return this.weekReply ?? { order: [{ id: '烤鱼', num: this.weekly }, ...this.otherWeekly] };
         case 'CargoShipsRequest':
           if (this.cargo == null) throw Error('货单读取失败');
@@ -37,7 +39,10 @@ function mock() {
         case 'FinishWorkerOrderRequest':
           assert.equal(response, 'FinishWorkerOrderResponse');
           for (const item of this.onWater.find(row => row.index === body.index)?.requirements ?? []) {
-            if (item.id === '烤鱼') { assert(this.stock >= item.num); this.stock -= item.num; }
+            if (item.id === '烤鱼') {
+              if (this.stock < item.num) throw Object.assign(new Error('游戏返回：订单材料不足'), { request: name, prompt: {} });
+              this.stock -= item.num;
+            }
             else {
               const stored = this.otherStock.find(row => row.itemId === item.id);
               assert(stored && stored.num >= item.num); stored.num -= item.num;
@@ -56,6 +61,21 @@ async function plan(client, withCargo = false, produce = false) {
 }
 
 export async function testResidentOrders() {
+  const town = mock();
+  town.buildings = [1, 2, 3].map(id => ({ buildingId: id + '食品厂', level: 1, buildFinishTime: now - 1 }));
+  const buildings = await surveyWorld(town, protocol, { config, player: town.player });
+  let allowFinish = true, checks = 0;
+  const enabled = kind => {
+    if (kind !== 'finishUpgrade') return false;
+    checks++;
+    return allowFinish;
+  };
+  const finishes = () => planWorld(buildings, { config, enabled }).actions.filter(step => step.kind === 'finishUpgrade');
+  assert.equal(finishes().length, 3);
+  assert.equal(checks, 1, '同一轮规划只需复核一次同类动作');
+  allowFinish = false;
+  assert.equal(finishes().length, 0);
+  assert.equal(checks, 2, '下一轮规划必须重新读取动作开关');
   await testManualResidentOrder();
   await testActualShortages();
   await testWeeklyPriority();
@@ -63,7 +83,7 @@ export async function testResidentOrders() {
   const held = await plan(client);
   assert.deepEqual(held.actions, []);
   assert.equal(held.orderDecisions[0].status, 'reserved');
-  assert.match(held.orderDecisions[0].reason, /周订单预留 50.*可用 0.*上限 50/);
+  assert.match(held.orderDecisions[0].reason, /商人订单预留 50.*可用 0.*上限 50/);
   client.weekly = 3;
   client.cargo = 47;
   assert.deepEqual((await plan(client, true)).orderDecisions[0].shortages[0],
@@ -105,7 +125,7 @@ export async function testResidentOrders() {
 }
 
 async function testManualResidentOrder() {
-  const context = client => ({ config, player: client.player, cargoEnabled: () => true });
+  const context = client => ({ config, player: client.player });
   const survey = client => surveyWorld(client, protocol, { ...context(client), ordersOnly: true, includeCargo: true });
   const setup = () => {
     const client = mock();
@@ -180,24 +200,40 @@ async function testManualResidentOrder() {
   await assert.rejects(submitResidentOrder(auto, protocol, { ...context(auto), index: 2, orderKey: observed.orders[1].orderKey }), /刷新|处理/);
   assert.equal(auto.calls.filter(n => n === 'FinishWorkerOrderRequest').length, 1);
 
-  const weekly = setup();
-  weekly.weekly = weekly.stock = 50;
-  weekly.otherWeekly = [{ id: '淡水', num: 1 }];
-  const weeklyKey = (await survey(weekly)).orders[1].orderKey;
-  assert.match((await submitResidentOrder(weekly, protocol, { ...context(weekly), index: 2, orderKey: weeklyKey })).label, /周订单待补 烤鱼 ×3/);
-
-  for (const block of [c => { c.weekly = 50; }, c => { c.cargo = 49; }, c => { c.cargo = null; }, c => { c.stock = 0; }]) {
-    const waiting = setup();
-    const id = (await survey(waiting)).orders[1].orderKey;
-    block(waiting);
-    await assert.rejects(submitResidentOrder(waiting, protocol, { ...context(waiting), index: 2, orderKey: id }), /预留|材料|库存|贸易港/);
-    assert(!waiting.calls.includes('FinishWorkerOrderRequest'));
+  for (const reserve of [c => { c.weekly = 50; }, c => { c.cargo = 49; }, c => { c.weekly = c.cargo = null; }]) {
+    const manual = setup();
+    reserve(manual);
+    const id = (await survey(manual)).orders[1].orderKey;
+    manual.calls.length = 0;
+    await submitResidentOrder(manual, protocol, { ...context(manual), index: 2, orderKey: id });
+    assert.equal(manual.stock, 47, '玩家可以选择把已预留的实际库存用于当前订单');
+    assert.equal(manual.calls.filter(name => name === 'FinishWorkerOrderRequest').length, 1);
+    assert(!manual.calls.some(name => ['WeekInfoRequest', 'WeekOrderInfoRequest', 'CargoShipsRequest'].includes(name)));
   }
+  for (const itemReply of [{ items: [{ itemId: '烤鱼', num: 0 }] }, {}, new Error('库存请求超时')]) {
+    const manual = setup();
+    manual.itemReply = itemReply;
+    const id = (await survey(manual)).orders[1].orderKey;
+    const pick = { ...context(manual), index: 2, orderKey: id };
+    const warning = await submitResidentOrder(manual, protocol, pick);
+    assert.match(warning.stockWarning, itemReply.items ? /还缺烤鱼 ×3/ : /库存尚未同步/);
+    assert(!manual.calls.includes('FinishWorkerOrderRequest'), '确认缺料提示之前不交单');
+    const delivered = await submitResidentOrder(manual, protocol, { ...pick, acceptStockWarning: true });
+    assert.deepEqual(delivered.reward, reward, '本地库存不足或未同步时由游戏核定实际库存');
+    assert.equal(manual.calls.filter(name => name === 'FinishWorkerOrderRequest').length, 1);
+  }
+  const short = setup();
+  short.stock = 2;
+  const shortKey = (await survey(short)).orders[1].orderKey;
+  const shortPick = { ...context(short), index: 2, orderKey: shortKey };
+  assert.match((await submitResidentOrder(short, protocol, shortPick)).stockWarning, /还缺烤鱼 ×1/);
+  await assert.rejects(submitResidentOrder(short, protocol, { ...shortPick, acceptStockWarning: true }), /游戏返回：订单材料不足/);
+  assert.equal(short.calls.filter(name => name === 'FinishWorkerOrderRequest').length, 1);
   const cancelled = setup();
   const cancelKey = (await survey(cancelled)).orders[1].orderKey;
   cancelled.calls.length = 0;
   await assert.rejects(submitResidentOrder(cancelled, protocol, { ...context(cancelled), index: 2, orderKey: cancelKey,
-    enabled: () => !cancelled.calls.includes('CargoShipsRequest') }), /已取消/);
+    enabled: () => !cancelled.calls.includes('AllItemRequest') }), /已取消/);
   assert(!cancelled.calls.includes('FinishWorkerOrderRequest'));
 }
 
@@ -215,7 +251,7 @@ async function testActualShortages() {
     { config: cfg, enabled: key => ['finishOrder', 'startProduce'].includes(key) });
   const first = await inspect();
   const decision = first.orderDecisions[0];
-  assert.match(decision.reason, /烤鱼.*可从周订单临时使用 3/);
+  assert.match(decision.reason, /烤鱼.*可从商人订单临时使用 3/);
   assert.deepEqual(decision.shortages.map(s => [s.id, s.missing]), [['烤鱼', 0], ['晾衣架', 1]]);
   assert.deepEqual(decision.harvestNeeds, [{ id: '晾衣架', missing: 1 }]);
   assert(!first.actions.some(a => a.kind === 'finishOrder'));
@@ -247,6 +283,7 @@ async function testWeeklyPriority() {
   assert.deepEqual(writeIndices(await plan(client)), [], '周单全部材料到齐时保留给玩家手动交付');
 
   client.otherStock = []; client.stock = 50; client.weekly = 50;
+  client.buildings = [{ buildingId: '1食品厂', level: 1, factory: { factoryQ: [], finishedProducts: [] } }];
   client.cargo = 48;
   assert.deepEqual((await plan(client, true)).actions, [],
     '现货已全部算作周单预留，但其中有 48 件也是货轮所需，剩下 2 件交不了居民单');
@@ -399,7 +436,9 @@ async function testHarvestOrders() {
     await run(s);
     assert.equal(s.client.calls.filter(n => n === 'FinishWorkerOrderRequest').length, Object.keys(options).length ? 0 : 1);
     const followup = !options.pause && options.confirm !== false;
-    assert.equal(s.client.calls.filter(n => n === 'AllItemRequest').length, followup ? (options.reserved ? 2 : 3) : 1);
+    assert.equal(s.client.calls.filter(n => n === 'AllItemRequest').length, followup ? (options.reserved ? 2 : 4) : 1,
+      '居民交付确认后额外读取完整库存，核销本次材料预留');
+    if (!Object.keys(options).length) assert(s.client.calls.lastIndexOf('AllItemRequest') > s.client.calls.indexOf('FinishWorkerOrderRequest'));
     assert.equal(s.client.calls.filter(n => n === 'AllResourceRequest').length, 1, '补交只核对订单库存和预留');
   }
   // Manual world run and the CLI share the same round executor, including reroll protection.
@@ -428,7 +467,8 @@ async function testHarvestOrders() {
     '农田按 v74 的 CriticalAsset.reward 读取本次实际到账产物');
 
   const realNow = Date.now;
-  let time = realNow();
+  // DispFactoryJob.finishTime 是秒级 int32，虚拟快照也使用整秒起点。
+  let time = Math.floor(realNow() / 1000) * 1000;
   const start = time;
   const fast = scenario({ finishAt: start + 5000 });
   const deliveries = [];

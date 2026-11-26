@@ -99,7 +99,7 @@ try {
 
   const schedule = rewardSchedule(session.client);
   const unlockTasks = ['adShop', 'weekPass', 'trialSweep', 'dailyRewards', 'chests', 'museumCollect', 'museumExplore',
-    'petCollect', 'petBreed', 'worldOnline', 'tradeTasks', 'seasonTasks', 'museumRevenue', 'museumAchievements',
+    'petCollect', 'petBreed', 'worldOnlineRewards', 'tradeTasks', 'seasonTasks', 'museumRevenue', 'museumAchievements',
     'heroGrowth', 'stageAuto', 'treasureLoot'];
   for (const key of [...unlockTasks, 'mail']) schedule.defer(key, schedule.now() + 3600);
   schedule.defer('museumExplore:1', schedule.now() + 3600);
@@ -113,12 +113,19 @@ try {
 
   const pushReport = () => session.client.emit('message', { name: 'SCNewCampaignReport', body: {} });
   const unclaimed = uid => ({ uid, received: false, rewards: { assetPackage: { asset: [{ id: 'RUBY', num: 1 }] } } });
-  assert.equal(session.loop.running, false, '验证未启动挂机时的推送领奖');
+  assert.equal(session.loop.running, false);
   reportRecords = [unclaimed(1)];
+  pushReport();
+  assert.equal(session.reportClaim, null, '未启动挂机时推送不进入自动领奖队列');
+  assert.equal(reportReads, 0);
+  assert.equal(reportWrites, 0);
+  session.loop.running = true;
+  session.loop.tasks.campaignReports = true;
+  session.preferences.activityAutomation.pirates = true;
   pushReport();
   assert(session.reportClaim, '新战报应进入账号的串行领奖队列');
   await session.reportClaim;
-  assert.equal(reportWrites, 1, '未启动挂机也应按原开关领取新战报');
+  assert.equal(reportWrites, 1, '挂机运行时按活动和细项开关领取新战报');
   pushReport();
   await session.reportClaim;
   assert.equal(reportWrites, 1, '已领取战报不应重复提交');
@@ -131,6 +138,36 @@ try {
   assert.equal(reportReads, readsBeforeDisabled);
 
   session.loop.tasks.campaignReports = true;
+  const previousPreferences = session.preferences;
+  session.preferences = defaultSettings();
+  session.preferences.activityAutomation.pirates = false;
+  pushReport();
+  assert.equal(session.reportClaim, null, '关闭活动总开关后不启动推送领奖');
+  assert.equal(reportReads, readsBeforeDisabled);
+  session.preferences.activityAutomation.pirates = true;
+  onReportRead = () => { session.preferences.activityAutomation.pirates = false; };
+  pushReport();
+  await session.reportClaim;
+  assert.equal(reportWrites, 1, '列表读取期间关闭活动总开关，发送前必须停止');
+  session.preferences = previousPreferences;
+  onReportRead = () => { session.loop.running = false; };
+  pushReport();
+  await session.reportClaim;
+  assert.equal(reportWrites, 1, '列表读取期间停止挂机，发送前必须停止');
+  session.loop.running = true;
+  onReportRead = null;
+  const queuedReadGate = gate();
+  session.queueTail = queuedReadGate.promise;
+  pushReport();
+  const stoppedClaim = session.reportClaim;
+  assert(stoppedClaim, '运行时的推送先进入账号队列');
+  session.loop.running = false;
+  const readsBeforeStoppedQueue = reportReads;
+  queuedReadGate.resolve();
+  await stoppedClaim;
+  assert.equal(reportReads, readsBeforeStoppedQueue, '队列等待期间停止挂机，出队时不得读取领奖');
+  assert.equal(reportWrites, 1);
+  session.loop.running = true;
   onReportRead = () => { session.loop.tasks.campaignReports = false; };
   pushReport();
   await session.reportClaim;
@@ -181,6 +218,7 @@ try {
   assert.equal((await manualReport(false)).status, 400, '手动战报领取仍需明确确认');
   assert.equal(reportReads, beforeNoConfirm, '未确认不能读取或提交战报');
   session.loop.tasks.campaignReports = false;
+  session.loop.running = false;
   const fromPush = await manualReport();
   assert.equal(fromPush.status, 200);
   assert(fromPush.data.results.some(entry => entry.skipped && /前次战报领取结果未确认/.test(entry.reason)), '手动活动入口应保留推送留下的未知记录');
@@ -221,6 +259,9 @@ try {
   const duplicateReceived = receivedManual();
   const duplicateManual = manualReport();
   session.loop.tasks.campaignReports = true;
+  session.loop.running = true;
+  session.loop.tasks.campaignReports = true;
+  session.preferences.activityAutomation.pirates = true;
   pushReport();
   const queuedPush = session.reportClaim;
   assert(queuedPush, '手动领取期间，推送应进入同账号队列');
@@ -282,6 +323,7 @@ try {
       return protocol.GotRewardResponse.decode(protocol.GotRewardResponse.encode({ reward: { asset: [{ id: 'RUBY', num: 1 }] } }).finish());
     };
     const settings = detailed ? defaultSettings() : null;
+    if (settings) settings.activityAutomation.pirates = true;
     const ledger = createUsageLedger('loop-reports-' + detailed, { file: path.join(dir, 'loop-reports-' + detailed + '.json') });
     for (const keys of [['campaignReports'], ['battleReportRewards'], ['campaignReports', 'battleReportRewards']]) {
       records.push(unclaimed(records.length + 1));

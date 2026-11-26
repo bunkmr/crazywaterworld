@@ -9,6 +9,9 @@ export function seasonalFixture() {
   const protocol = loadProtocol(),
     config = getConfig(),
     settings = defaultSettings();
+  settings.merchant.enabled = true;
+  settings.merchant.fullCargoRoutes = false;
+  settings.activityAutomation.beauty = true;
   const now = Math.floor(Date.UTC(2026, 10, 5, 4) / 1000);
   const client = new EventEmitter();
   client.connected = true;
@@ -46,6 +49,7 @@ export function seasonalFixture() {
     mode: '',
     onRead: null,
     onWrite: null,
+    diamonds: 0,
     stock: { 活动26捞尸人_抽奖券: 12, 代颜人投票券: 9 },
     shop: { shopItem: [], resetTime: now + 86400 },
     cross: {
@@ -91,6 +95,7 @@ export function seasonalFixture() {
       gotReportRwdId: 0,
       guildReportNum: 6
     },
+    nextTradePid: 100,
     markets: { 10: city(40), 20: city(65) },
     radar: {
       radar: [
@@ -102,6 +107,7 @@ export function seasonalFixture() {
   };
   const reward = { reward: { asset: [{ id: '木材', num: 2 }] } };
   const reads = {
+    AllResource: () => ({ list: [{ res: 4, amount: state.diamonds }] }),
     AllItem: () => ({ items: Object.entries(state.stock).map(([itemId, num]) => ({ itemId, num })) }),
     SnowballDetail: () => state.snow,
     CompassWheelInfo: () => state.wheel,
@@ -176,12 +182,37 @@ export function seasonalFixture() {
       state.beauty.gotVote = true;
       return reward;
     },
+    TradeCityReport: (b) => {
+      const market = state.markets[b.cityId];
+      market.isReport = true;
+      state.trade.guildReportNum++;
+      const report = {
+        cityId: b.cityId,
+        reportNum: state.trade.guildReportNum,
+        specGoodsId: market.specGoodsId,
+        rareGoodsId: market.rareGoodsId,
+        reportName: '离线共享测试'
+      };
+      Object.assign(state.radar.radar.find(row => row.cityId === b.cityId) ?? {}, report);
+      const body = protocol.SCTradeCityReport.decode(protocol.SCTradeCityReport.encode(report).finish());
+      client.emit('message', { name: 'SCTradeCityReport', body });
+      return {};
+    },
+    TradeCargoUpgrade: () => {
+      const next = config.tables.TradeShipCfg.data.find(ship => ship.lv === state.trade.cargo.cargoLv + 1);
+      if (!next || state.trade.player.profit < next.upMoney || state.diamonds < next.upCost[1]) throw Error('升级条件不足');
+      state.diamonds -= next.upCost[1];
+      state.trade.cargo.cargoLv = next.lv;
+      return { cargo: state.trade.cargo };
+    },
     TradeBuy: (b) => {
       const t = state.trade,
         quote = state.markets[b.cityId].goods.find((r) => r.goodsId === b.goodsId);
       t.player.coins -= b.buyNum * quote.price;
+      quote.stock += b.buyNum;
+      state.nextTradePid = Math.max(state.nextTradePid, ...t.player.goods.map(g => g.pid + 1));
       t.player.goods.push({
-        pid: 100,
+        pid: state.nextTradePid++,
         goodsId: b.goodsId,
         cityId: b.cityId,
         buyPrice: quote.price,
@@ -189,20 +220,35 @@ export function seasonalFixture() {
       });
       return { player: t.player };
     },
+    TradeSpeed: (b) => {
+      const cargo = state.trade.cargo;
+      state.stock['海商王加速'] -= b.useNum;
+      const now = Math.floor((Date.now() + client.serverClockOffsetMs) / 1000);
+      cargo.moveEndTime = Math.max(now, cargo.moveEndTime - b.useNum * 1800);
+      if (cargo.moveEndTime === now) {
+        cargo.cityId = cargo.moveToCityId;
+        cargo.moveToCityId = 0;
+      }
+      return { moveEndTime: cargo.moveEndTime };
+    },
     TradeMove: (b) => {
       const c = state.trade.cargo;
       c.moveToCityId = b.mvToCityId;
-      c.moveEndTime = now + 7200;
+      c.moveStartTime = Math.floor((Date.now() + client.serverClockOffsetMs) / 1000);
+      c.moveEndTime = c.moveStartTime + 7200;
       return { cargo: c };
     },
     TradeSell: (b) => {
       const t = state.trade.player,
         item = t.goods.find((g) => g.pid === b.pid),
         price = state.markets[b.cityId].goods.find((g) => g.goodsId === item.goodsId).price;
-      const gain = Math.ceil((price - item.buyPrice) * b.sellNum * 1.03);
+      const difference = (price - item.buyPrice) * b.sellNum;
+      const margin = config.tables.TradeShipCfg.data.find(row => row.lv === state.trade.cargo.cargoLv).profitMargin;
+      const gain = difference > 0 ? Math.ceil(difference * (1 + margin / 10000)) : difference;
       t.coins += gain + item.buyPrice * b.sellNum;
-      t.profit += gain;
-      t.goods = t.goods.filter((g) => g.pid !== item.pid);
+      t.profit += Math.max(0, gain);
+      item.num -= b.sellNum;
+      t.goods = t.goods.filter((g) => g.num > 0);
       return { player: t };
     },
     GotTradeAchievement: () => {

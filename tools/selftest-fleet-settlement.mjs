@@ -5,6 +5,7 @@ import os from 'node:os';
 import { createUsageLedger } from '../src/automation-settings.mjs';
 import {
   checkFleetSettlement,
+  invalidateFleetReports,
   settleFleetSnapshot,
   radarEvents,
   recordsInWorld
@@ -34,7 +35,7 @@ const add = (ledger, key, details, confirmed = true, counters = {}) => {
   const t = ledger.reserve(counters, {}, {}, { uniqueKey: key, details });
   if (confirmed) ledger.confirm(t);
 };
-const settle = (l, fleets, opts = {}) => settleFleetSnapshot(l, { worldId: world, now, fleets, ...opts });
+const settle = (l, fleets, opts = {}) => settleFleetSnapshot(l, { worldId: world, now, readStartedAt: Date.now(), fleets, ...opts });
 const test = async (name, fn) => {
   await fn();
   console.log('通过：' + name);
@@ -158,6 +159,90 @@ await test('关闭任务或跨重启也核对旧占用，核对只读、不派�
   assert.equal(f.client.writes.length, 0);
   assert.equal(l.confirmedCounters().radarPetrol, 500);
 });
+await test('旧情报派遣未获确认，等待十五分钟后按新回包释放归队舰队，保留汽油和防重键', async () => {
+  const id = '2远征船', uid = '9007199254740995', key = 'radar-send:' + world + ':' + uid;
+  const event = { uid, eventId: 20001, state: 1, createTime: 1, gridIdx: 0, citySpy: { cityId: 100 } };
+  for (const events of [[event], []]) {
+    const file = path.join(dir, ++seq + '.json');
+    const old = createUsageLedger('sample', { file, now: () => Date.now() - 16 * 60_000 });
+    add(old, key, { kind: 'radarSend', buildingId: id, eventKey: uid, active: true }, false, { radarPetrol: 500 });
+    const ledger = createUsageLedger('sample', { file });
+    const client = { request: async name => {
+      if (name === 'MyFleetsRequest') return { fleets: [home(id)] };
+      if (name === 'RadarInfoRequest') return { radarInfo: { events } };
+      assert.fail('不应补发操作 ' + name);
+    } };
+    assert.equal((await checkFleetSettlement(client, { worldId: world }, ledger)).length, 1);
+    const record = ledger.keyRecords()[key];
+    assert.equal(record.details.active, false);
+    assert.equal(record.confirmed, false);
+    assert.equal(fleetRecordReason(ledger.keyRecords(), id, world), '');
+    assert.equal(ledger.pendingCounters().radarPetrol, 500);
+    assert.equal(ledger.confirmedCounters().radarPetrol ?? 0, 0);
+    assert.throws(() => ledger.reserve({}, {}, {}, { uniqueKey: key }), /重复发送/);
+    assert.deepEqual(await checkFleetSettlement(client, { worldId: world }, ledger), []);
+  }
+});
+await test('过期的未知情报仍须完整事件和同队空闲证据；迟到快照和进行中的事件不解锁', () => {
+  const id = '2远征船', key = 'radar-send:' + world + ':' + fk;
+  const l = createUsageLedger('sample', {
+    file: path.join(dir, ++seq + '.json'), now: () => Date.now() - 16 * 60_000
+  });
+  add(l, key, { kind: 'radarSend', buildingId: id, eventKey: fk, active: true }, false);
+  const fleet = home(id);
+  const reservedAt = l.reservationTime(key);
+  assert.deepEqual(settle(l, [fleet], { events: [], readStartedAt: reservedAt + 15 * 60_000 - 1 }), []);
+  for (const fleets of [[], [home('1远征船')], [fleet, fleet], [{ ...fleet, state: 2 }],
+    [{ ...fleet, curGridIdx: undefined }], [{ ...fleet, targetGridIdx: 999 }],
+    [{ ...fleet, targetCityId: 5 }], [{ ...fleet, repairing: { endTs: now + 1 } }],
+    [{ ...fleet, autoFight: { isOn: true } }]]) {
+    assert.deepEqual(settle(l, fleets, { events: [] }), []);
+  }
+  for (const events of [null, radarEvents({ events: [], fixedEvent: { ...radar, state: 2 } }),
+    radarEvents({ events: [], fixedEvent: { ...radar, startTime: now - 1 } })]) {
+    assert.deepEqual(settle(l, [fleet], { events }), []);
+  }
+  assert.deepEqual(settle(l, [fleet], { events: [], baseline: { [key]: { id: 'old', confirmed: false } } }), []);
+  assert(l.keyRecords()[key].details.active);
+  assert.equal(settle(l, [fleet], { events: [], readStartedAt: reservedAt + 15 * 60_000 }).length, 1);
+});
+await test('联盟情报自动处理可用已解锁舰队处理新目标，原目标和未确认耗材继续预留', async () => {
+  const f = pirateAdvanceFixture(), id = f.fleet.buildingId;
+  const original = { uid: '9001', eventId: 21001, state: 1, createTime: 10, gridIdx: 51,
+    refugee: { requirements: [{ id: '木材', num: 1 }] } };
+  const next = { uid: '9003', eventId: 10001, state: 1, createTime: 10, gridIdx: 53, pirate: { type: 1, level: 1 } };
+  const events = [original, { ...original, uid: '9002', gridIdx: 52 }, next];
+  const key = 'radar-send:' + f.player.worldId + ':' + original.uid;
+  const file = path.join(dir, ++seq + '.json');
+  const old = createUsageLedger('sample', { file, now: () => Date.now() - 16 * 60_000 });
+  add(old, key, { kind: 'radarSend', buildingId: id, eventKey: original.uid, active: true, materialCeilings: { 木材: 0 } },
+    false, { radarPetrol: 500 });
+  const ledger = createUsageLedger('sample', { file });
+  f.player.guildId = '1001007';
+  f.fleet.autoFight.isOn = false;
+  Object.assign(f.settings.radar, { runEnabled: true, enabled: true, fleetIds: [id], types: ['refugee', 'pirate'], allowMaterials: true });
+  f.config.tables.ModuleOpenCfg.data.push({ moduleId: '联盟情报', playerLevel: 16 });
+  f.config.tables.WorldParamCfg.data.push({ paramName: '情报事件消耗汽油', paramValue: 500 });
+  const read = f.client.request;
+  f.client.request = async (name, ...args) => {
+    if (name === 'RadarInfoRequest') return { radarInfo: { events } };
+    if (name === 'AllItemRequest') return { items: [{ itemId: '汽油', num: 1000 }, { itemId: '木材', num: 1 }] };
+    return read(name, ...args);
+  };
+  const sent = [];
+  f.client.sendWatch = async (name, body) => {
+    sent.push({ name, uid: body.uid.low, fleets: body.fleetBuildingIds });
+    next.state = 3;
+  };
+  await runAllianceRadar(f.client, f.config, f.player, {
+    getSettings: () => f.settings, enabled: () => true, ledger, report: () => {}
+  });
+  assert.deepEqual(sent, [{ name: 'RadarSendFleetsRequest', uid: 9003, fleets: [id] }]);
+  assert(ledger.hasKey(key));
+  assert.equal(ledger.keyRecords()[key].confirmed, false);
+  assert.equal(ledger.pendingCounters().radarPetrol, 500);
+  assert.equal(ledger.confirmedCounters().radarPetrol, 500);
+});
 await test('Boss漏掉行军时只用本期个人战报或跨日归队解除，保留每日防重键', async () => {
   const l = make(),
     id = '1远征船',
@@ -242,7 +327,9 @@ await test('货轮确认保留一次参与键，首杀不能只按返航推断�
     true
   );
   settle(l, [home(id)], { kills: [{ type: 3, maxKilledLevel: 21 }] });
-  assert(fleetRecordReason(l.keyRecords(), id, world));
+  assert.equal(fleetRecordReason(l.keyRecords(), id, world), '');
+  assert.equal(l.keyRecords()[pk].details.outcome, 'started');
+  assert.equal(l.keyRecords()[pk].details.active, false);
   settle(l, [home(id)], { kills: [{ type: 3, maxKilledLevel: 22 }] });
   assert.equal(l.keyRecords()[pk].details.outcome, 'won');
 });
@@ -336,5 +423,166 @@ await test('未确认的货轮请求仅在目标已消失且舰队到家时解�
   assert.equal(fleetRecordReason(l.keyRecords(), id, world), '');
   assert.equal(l.pendingCounters().treasurePetrol, 500);
   assert(l.hasKey(key));
+});
+await test('旧首杀缺少战报仍能释放已归队舰队，保留未知结果和汽油防重', async () => {
+  for (const confirmed of [true, false]) {
+    const l = make(), id = '1远征船', key = 'pirate-first:' + world + ':3:22:701';
+    const details = { world, buildingId: id, outcome: confirmed ? 'started' : 'unknown', sentAt: (now - 901) * 1000 };
+    add(l, key, details, confirmed, { piratePetrol: 300 });
+    const events = [];
+    const client = {
+      connected: true,
+      serverClockOffsetMs: now * 1000 - Date.now(),
+      emit: (name, event) => events.push({ name, event }),
+      request: async (name) => {
+        if (name === 'MyFleetsRequest') return { fleets: [home(id)] };
+        if (name === 'PirateKillRecordRequest') return { records: [{ type: 3, maxKilledLevel: 21 }] };
+        assert.fail('不应补造战报或发出写请求 ' + name);
+      }
+    };
+    await checkFleetSettlement(client, { worldId: world }, l);
+    assert.equal(l.keyRecords()[key].details.active, false);
+    assert.equal(l.keyRecords()[key].details.outcome, details.outcome);
+    assert.equal(l.keyRecords()[key].confirmed, confirmed);
+    assert.equal(fleetRecordReason(l.keyRecords(), id, world), '');
+    assert.equal(l.snapshot().counters.piratePetrol, 300);
+    assert.equal(l.pendingCounters().piratePetrol ?? 0, confirmed ? 0 : 300);
+    assert.equal(l.confirmedCounters().piratePetrol ?? 0, confirmed ? 300 : 0);
+    assert.throws(() => l.reserve({ piratePetrol: 300 }, {}, {}, { uniqueKey: key, details }), /重复发送/);
+    const reopened = createUsageLedger('sample', { file: path.join(dir, seq + '.json') });
+    assert.equal(fleetRecordReason(reopened.keyRecords(), id, world), '');
+    assert(reopened.hasKey(key));
+    assert.equal(events[0].name, 'diagnostic');
+    assert.equal(events[0].event.event, 'fleet-settlement');
+    assert.equal(events[0].event.changes.length, 1);
+    // 舰队随后参与其他任务，旧首杀不能再次锁住它。
+    settle(l, [{ ...home(id), state: 2, targetGridIdx: 999 }]);
+    assert.equal(l.keyRecords()[key].details.active, false);
+  }
+});
+await test('刚发送首杀、非归队状态、重复舰队和迟到快照均不能提前解除占用', () => {
+  for (const confirmed of [true, false]) {
+    const l = make(), id = '2远征船', key = 'pirate-first:' + world + ':3:22:701';
+    const details = { kind: 'pirateFirst', world, buildingId: id, outcome: 'started', sentAt: (now - 901) * 1000 };
+    add(l, key, details, confirmed, { piratePetrol: 300 });
+    const baseline = l.keyRecords();
+    for (const fleet of [
+      { ...home(id), state: 2 }, { ...home(id), state: 3 }, { ...home(id), state: 4 },
+      { ...home(id), state: 5 }, { ...home(id), curGridIdx: 4 },
+      { ...home(id), curGridIdx: undefined }, { ...home(id), treasureLootUid: 1 },
+      { ...home(id), chipWar: { rewardTs: 1 } }, home('3远征船')
+    ]) settle(l, [fleet]);
+    settle(l, [home(id), home(id)]);
+    settle(l, [home(id)], { baseline: { [key]: { ...baseline[key], id: 'old-record' } } });
+    assert.notEqual(l.keyRecords()[key].details.active, false);
+    assert(fleetRecordReason(l.keyRecords(), id, world));
+    if (!confirmed) {
+      l.updateKeyDetails(key, { ...details, sentAt: now * 1000 });
+      settle(l, [home(id)]);
+      assert.notEqual(l.keyRecords()[key].details.active, false);
+      assert.equal(l.pendingCounters().piratePetrol, 300);
+    }
+  }
+});
+function pagedPirateReports(reports) {
+  const ledger = make(), id = '1远征船', key = 'pirate-first:' + world + ':3:22:701';
+  add(ledger, key, { kind: 'pirateFirst', world, buildingId: id, type: 3, level: 22,
+    scenarioId: 1, ownBattle: true, battleAt: now - 10, outcome: 'started' }, true, { piratePetrol: 300 });
+  const state = { reports, calls: [], onPage: () => {} };
+  const client = {
+    connected: true,
+    serverClockOffsetMs: now * 1000 - Date.now(),
+    request: async (name, body, response, timeout) => {
+      if (name === 'MyFleetsRequest') return { fleets: [home(id)] };
+      if (name === 'PirateKillRecordRequest') return { records: [] };
+      assert.equal(name, 'CampaignReportsRequest');
+      assert.equal(ledger.keyRecords()[key].details.active, false, '开始读取战报前即已释放归队舰队');
+      assert.equal(fleetRecordReason(ledger.keyRecords(), id, world), '');
+      state.calls.push(body.pageNo);
+      state.onPage(body.pageNo, timeout);
+      return { total: state.reports.length, reports: [state.reports[body.pageNo]] };
+    }
+  };
+  return { ledger, key, client, state, check: () => checkFleetSettlement(client, { worldId: world }, ledger) };
+}
+const pirateReport = {
+  uid: 8001, type: 1, scenarioId: 1, pirate: { type: 3, level: 22 }, createTime: now - 10, win: false
+};
+const unrelatedReport = { uid: 8002, type: 1, scenarioId: 1, pirate: { type: 1, level: 1 }, createTime: now - 20, win: false };
+await test('历史战报分多轮最多两页，末页之前释放舰队但不认定唯一战果', async () => {
+  const f = pagedPirateReports([...Array.from({ length: 4 }, (_value, index) => ({ ...unrelatedReport, uid: 8100 + index })), pirateReport]);
+  await f.check();
+  assert.deepEqual(f.state.calls, [0, 1]);
+  assert.equal(f.ledger.keyRecords()[f.key].details.outcome, 'started');
+  await f.check();
+  assert.deepEqual(f.state.calls, [0, 1, 2, 3]);
+  assert.equal(f.ledger.keyRecords()[f.key].details.outcome, 'started');
+  await f.check();
+  assert.deepEqual(f.state.calls, [0, 1, 2, 3, 4]);
+  assert.equal(f.ledger.keyRecords()[f.key].details.outcome, 'lost');
+  assert.equal(f.ledger.confirmedCounters().piratePetrol, 300);
+});
+await test('分页期间总数变化会丢弃旧证据并从首页重读，新战报推送也清除扫描', async () => {
+  const f = pagedPirateReports([pirateReport, ...Array.from({ length: 3 }, (_value, index) => ({ ...unrelatedReport, uid: 8100 + index }))]);
+  await f.check();
+  f.state.reports = Array.from({ length: 5 }, (_value, index) => ({ ...unrelatedReport, uid: 8200 + index }));
+  await f.check();
+  assert.deepEqual(f.state.calls, [0, 1, 2]);
+  await f.check();
+  assert.deepEqual(f.state.calls, [0, 1, 2, 0, 1]);
+  invalidateFleetReports(f.client);
+  await f.check();
+  assert.deepEqual(f.state.calls, [0, 1, 2, 0, 1, 0, 1]);
+  await f.check();
+  await f.check();
+  assert.equal(f.ledger.keyRecords()[f.key].details.outcome, 'started');
+  assert.equal(f.ledger.keyRecords()[f.key].details.active, false);
+  const count = f.state.calls.length;
+  await f.check();
+  assert.equal(f.state.calls.length, count, '读全后的结果在一分钟内复用');
+});
+await test('后续分页含第二份匹配战报时继续保留未知战果，不能提前按第一页确认', async () => {
+  const f = pagedPirateReports([pirateReport, unrelatedReport, { ...pirateReport, uid: 8003 }]);
+  await f.check();
+  assert.equal(f.ledger.keyRecords()[f.key].details.outcome, 'started');
+  await f.check();
+  assert.equal(f.ledger.keyRecords()[f.key].details.outcome, 'started');
+  assert.equal(f.ledger.keyRecords()[f.key].details.active, false);
+});
+await test('战报读取消耗八秒预算后让出本轮，下一轮从未读页继续', async () => {
+  const f = pagedPirateReports([unrelatedReport, { ...unrelatedReport, uid: 8004 }, pirateReport]);
+  const originalNow = Date.now;
+  let clock = originalNow();
+  Date.now = () => clock;
+  try {
+    f.state.onPage = (_page, timeout) => {
+      assert(timeout > 0 && timeout <= 8000);
+      clock += 8001;
+    };
+    await f.check();
+    assert.deepEqual(f.state.calls, [0]);
+    assert.equal(f.ledger.keyRecords()[f.key].details.active, false);
+    f.state.onPage = () => {};
+    await f.check();
+    assert.deepEqual(f.state.calls, [0, 1, 2]);
+    assert.equal(f.ledger.keyRecords()[f.key].details.outcome, 'lost');
+  } finally { Date.now = originalNow; }
+});
+await test('两百页扫描上限保留未知结果并缓存，避免下一轮立即重复刷历史', async () => {
+  const f = pagedPirateReports(Array.from({ length: 201 }, (_value, index) => index ? { ...unrelatedReport, uid: 9000 + index } : pirateReport));
+  for (let round = 0; round < 100; round++) await f.check();
+  assert.equal(f.state.calls.length, 200);
+  assert.equal(f.ledger.keyRecords()[f.key].details.outcome, 'started');
+  await f.check();
+  assert.equal(f.state.calls.length, 200);
+});
+await test('重复分页和缺少有效战报 UID 均不能当作完整扫描确认首杀', async () => {
+  for (const invalid of [{ ...unrelatedReport }, { ...unrelatedReport, uid: undefined }, { ...unrelatedReport, uid: 0 }]) {
+    const f = pagedPirateReports([pirateReport, unrelatedReport, invalid]);
+    await f.check();
+    await f.check();
+    assert.equal(f.ledger.keyRecords()[f.key].details.outcome, 'started');
+    assert.equal(f.ledger.keyRecords()[f.key].details.active, false);
+  }
 });
 console.log('舰队占用专项 ' + n + '/' + n + ' 通过');

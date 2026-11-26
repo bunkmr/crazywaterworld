@@ -1,9 +1,7 @@
 import { displayMaterial } from './config.mjs';
 import { normalize } from './worlds.mjs';
+import { emitDiagnostic } from './trace-log.mjs';
 
-// V74 domestic mini-game builds: use the SDK's app/channel pair as well as the
-// live AdvChannelCfg switch. Unknown or overseas packages must not use this path.
-const apps = new Map([['1400', '14021170'], ['1422', '14021167']]);
 const task = 'adShop';
 const title = '广告商店免广告领奖';
 const inProgress = new WeakSet();
@@ -13,24 +11,10 @@ export const AD_PAUSED_REASON = '广告等待期间任务已暂停或目标已�
 const REJECT_COOLDOWN_MS = 300_000;
 const adStates = new WeakMap();
 
-function versionAtLeast(version, minimum) {
-  if (!minimum) return true;
-  if (![version, minimum].every(v => typeof v === 'string' && /^\d+(\.\d+)*$/.test(v))) return false;
-  const actual = version.split('.').map(Number), required = minimum.split('.').map(Number);
-  for (let i = 0; i < Math.max(actual.length, required.length); i++) {
-    const diff = (actual[i] ?? 0) - (required[i] ?? 0);
-    if (diff !== 0) return diff > 0;
-  }
-  return true;
-}
-
-export function channelUnavailable(tables, player, clientInfo, language) {
+export function channelUnavailable(tables, player, clientInfo) {
   const channel = String(clientInfo?.channelId ?? '');
-  if (!apps.has(channel) || String(clientInfo?.appId) !== apps.get(channel) || language !== 'zh_CN'
-    || (player?.channelId && String(player.channelId) !== channel)
-    || (player?.appId && String(player.appId) !== apps.get(channel))) return '暂未确认此客户端支持国内免广告领奖';
   const settings = tables?.AdvChannelCfg?.data?.find(r => String(r.key) === channel);
-  if (settings?.isOpen !== true || !versionAtLeast(clientInfo.originVersion, settings.minAppVersion)) return '当前渠道或客户端版本未开放广告商店';
+  if (settings?.isOpen !== true) return '当前客户端渠道未开放广告功能';
   const level = tables?.ModuleOpenCfg?.data?.find(r => r.moduleId === '广告')?.playerLevel;
   if (!Number.isSafeInteger(level) || !Number.isSafeInteger(player?.level)) return '未能确认广告商店开放等级';
   if (player.level < level) return '角色达到 ' + level + ' 级开放';
@@ -41,18 +25,25 @@ export async function hasSkipPrivilege(client, tables, player) {
   const vip = tables?.VipLevelCfg?.data?.find(row => row.level === player?.vip?.vipLevel);
   if (vip?.effects?.some(([name, value]) => name === '免广告' && Number(value) > 0)) return true;
   const state = await client.request('FirstChargeRequest', {}, 'FirstChargeResponse');
-  return Array.isArray(state?.firstCharge?.record) && state.firstCharge.record.length > 0;
+  if (!Array.isArray(state?.firstCharge?.record)) return null;
+  return state.firstCharge.record.length > 0;
 }
 
-// 无权益账号需用户主动开启：协议层只发广告申请并等待，不播放视频。
+// 已开启的广告任务，无权益时统一申请并等待；旧 noPrivilege 值不再门控。
 // reason 非空表示不可领取；waitMs 为 0 表示账号有权益，与客户端一样立即领取。
-export async function adAccess(client, tables, { player, clientInfo, language, settings }) {
-  const reason = channelUnavailable(tables, player, clientInfo, language);
+export function adWaitMs(settings) {
+  const seconds = settings?.ads?.waitSeconds ?? 15;
+  if (!Number.isFinite(seconds) || seconds <= 0) throw new Error('广告等待时间必须大于 0');
+  return seconds * 1000;
+}
+
+export async function adAccess(client, tables, { player, clientInfo, settings }) {
+  const reason = channelUnavailable(tables, player, clientInfo);
   if (reason) return { reason };
-  if (await hasSkipPrivilege(client, tables, player)) return { waitMs: 0 };
-  const ads = settings?.ads;
-  if (ads?.noPrivilege !== true || !(ads.waitSeconds > 0)) return { reason: '当前账号没有免广告权益' };
-  return { waitMs: ads.waitSeconds * 1000 };
+  const privilege = await hasSkipPrivilege(client, tables, player);
+  if (privilege === null) return { reason: '尚未读取到首充记录，免广告权益未确认' };
+  if (privilege) return { waitMs: 0 };
+  return { waitMs: adWaitMs(settings) };
 }
 
 function adState(client) {
@@ -82,6 +73,9 @@ export const isAdNotFinished = error => !!error?.prompt?.args?.includes?.('adv n
 
 // 返回 false 表示等待被取消，调用方不能再发送领奖请求。
 export async function prepareAd(client, access, { type, id }, allowed) {
+  emitDiagnostic(client, 'ad-path', { module: 'ads', category: 'daily', request: 'WatchAdvRequest', type, id,
+    adMode: access.waitMs > 0 ? 'waiting' : 'privileged', waitMs: access.waitMs,
+    message: access.waitMs > 0 ? '广告领奖 · 无权益等待领取' : '广告领奖 · 有权益立即领取' });
   await client.request('WatchAdvRequest', { type, id }, 'OkResponse');
   const deadline = Date.now() + access.waitMs;
   while (Date.now() < deadline) {
@@ -102,14 +96,14 @@ async function readShop(client) {
   return products;
 }
 
-export async function claimAdShop(client, config, { player, clientInfo, language, enabled, schedule, report, getSettings }) {
+export async function claimAdShop(client, config, { player, clientInfo, enabled, schedule, report, getSettings }) {
   if (!enabled() || !schedule.due(task) || inProgress.has(client)) return;
   inProgress.add(client);
   const todayEnds = schedule.nextDay();
   const allowed = () => enabled() && schedule.now() < todayEnds;
   const retryIn = seconds => schedule.defer(task, Math.min(todayEnds, schedule.now() + seconds));
   try {
-    const access = await adAccess(client, config?.tables, { player, clientInfo, language, settings: getSettings?.() });
+    const access = await adAccess(client, config?.tables, { player, clientInfo, settings: getSettings?.() });
     if (access.reason) {
       report({ label: title, skipped: true, reason: access.reason });
       retryIn(1800);

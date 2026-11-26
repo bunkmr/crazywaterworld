@@ -3,6 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
+import { randomUUID } from 'node:crypto';
+import { createCaptureJournal, createCaptureRecovery } from '../src/capture-recovery.mjs';
+import { checkProxyPort, DEFAULT_PROXY_PORT, proxyPortFailure, validateProxyPort } from '../src/platform/proxy-port.mjs';
 
 import { acquireCaptureLock } from './capture-lock.mjs';
 import { pointsToCapture, prepareCaptureProxy } from './proxy-settings.mjs';
@@ -87,7 +90,7 @@ export async function main(argv = process.argv.slice(2), dependencies = {}) {
     io.error('此采集工具需要 Windows 抖音客户端和当前用户系统代理。');
     return 2;
   }
-  io.log('这是待验证的抖音登录样本采集，尚不支持直接扫码添加账号。');
+  io.log('这是抖音电脑客户端登录样本采集，样本需验证后才能用于添加账号。');
   io.log(`仅解密以下主机：${options.hosts.join(', ')}`);
   if (options.hosts.includes(DEFAULT_HOST)) {
     io.log('默认主机仅为微信版已知网关假设；抖音网关尚未确认。');
@@ -118,6 +121,8 @@ export async function main(argv = process.argv.slice(2), dependencies = {}) {
   let outcome;
   let stage = '加载采集组件';
   let cleanupFailed = false;
+  let journal, record;
+  const persist = () => { if (record) { record.phase = stage; journal.write(record); } };
   const installAbort = new AbortController();
   const finished = new Promise((resolve) => {
     outcome = (value) => {
@@ -135,14 +140,12 @@ export async function main(argv = process.argv.slice(2), dependencies = {}) {
     ['unhandledRejection', () => outcome({ code: 1, message: '采集发生异步异常。' })],
   ]);
   let exitCode = 1;
+  const port = dependencies.port ?? DEFAULT_PROXY_PORT;
   try {
     ca = dependencies.ca ?? await import('./mitm-ca.mjs');
     settings = dependencies.proxySettings ?? await import('./proxy-settings.mjs');
-    const proxyModule = dependencies.createProxy
-      ? { createProxy: dependencies.createProxy, DEFAULT_PROXY_PORT: 17322 }
-      : await import('./mitm-proxy.mjs');
-    const port = dependencies.port ?? proxyModule.DEFAULT_PROXY_PORT;
-    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('port');
+    const createProxy = dependencies.createProxy ?? (await import('./mitm-proxy.mjs')).createProxy;
+    validateProxyPort(port);
     for (const [event, handler] of handlers) runtime.on(event, handler);
     timer = later(() => outcome({ code: 124, message: '等待超时，未获得登录样本；抖音网关或协议可能不同，或客户端未使用系统代理。' }), options.timeout * 1000);
 
@@ -150,10 +153,27 @@ export async function main(argv = process.argv.slice(2), dependencies = {}) {
     releaseLock = await (dependencies.acquireLock ?? acquireCaptureLock)();
     if (done) return (await finished).code;
     stage = '检查遗留采集代理（如未恢复，请先运行 node tools/proxy-settings.mjs restore）';
+    const dataDir = path.resolve(dependencies.dataDir ?? runtime.env.CW_DATA_DIR ?? path.join(import.meta.dirname, '../data'));
+    journal = dependencies.journal ?? createCaptureJournal(runtime.env.CW_CAPTURE_STATE ?? path.join(dataDir, 'capture-session.json'));
+    const recovery = createCaptureRecovery({ journal, ca, proxySettings: settings, acquireLock: dependencies.acquireLock ?? acquireCaptureLock });
+    if (recovery.inspect().pending) {
+      stage = '恢复上次采集改动（请运行 node tools/start-console.mjs recover）';
+      throw new Error('unfinished capture');
+    }
     if (pointsToCapture(settings.readCurrent(), port)) throw new Error('stale capture proxy');
+    stage = '检查本地采集端口';
+    await (dependencies.checkProxyPort ?? checkProxyPort)(port);
+    if (done) return (await finished).code;
     stage = '准备本地测试 CA';
     const installedBefore = ca.isInstalled();
+    const initial = { version: 1, id: randomUUID(), port, startedAt: now().toISOString(), ready: false, keepCa: false,
+      ca: { installedBefore, installAttempted: false, created: false, fingerprint: null }, proxy: null };
+    journal.write(initial);
+    record = initial;
     const initialized = ca.initCa();
+    Object.assign(record.ca, { created: initialized.created, fingerprint: ca.caFingerprint?.() ?? null,
+      thumbprint: ca.caThumbprint?.() ?? null, file: ca.CA_CRT });
+    persist();
     if (installedBefore && initialized.created) {
       throw new Error('已有可信 CA 但缺少对应本地证书，请检查证书状态');
     }
@@ -165,13 +185,18 @@ export async function main(argv = process.argv.slice(2), dependencies = {}) {
       stage = '安装当前用户测试 CA';
       await ca.verifyRootView?.();
       installAbort.signal.throwIfAborted();
+      record.ca.installedBefore = ca.isInstalled(record.ca.thumbprint);
+    }
+    if (!record.ca.installedBefore) {
       // 安装可能在报错前已写入证书存储，所以先登记清理责任。
       removeCa = true;
+      record.ca.installAttempted = true;
+      persist();
       await ca.installCa({ signal: installAbort.signal });
       if (!ca.isInstalled()) throw new Error('CA verification');
     }
     stage = '启动本地采集代理';
-    proxy = proxyModule.createProxy({
+    proxy = createProxy({
       port,
       rawLogin: true,
       interceptHosts: options.hosts,
@@ -203,9 +228,13 @@ export async function main(argv = process.argv.slice(2), dependencies = {}) {
     await Promise.race([proxy.listen(), finished]);
     if (!done) {
       stage = '检查遗留采集代理（如未恢复，请先运行 node tools/proxy-settings.mjs restore）';
-      proxySettings = prepareCaptureProxy(settings, port);
+      proxySettings = prepareCaptureProxy(settings, port, {
+        onChange(snapshot) { record.proxy = snapshot; persist(); },
+      });
       stage = '备份并设置当前用户系统代理';
       proxySettings.enable();
+      record.ready = true;
+      persist();
       io.log('采集已就绪。现在打开 Windows 抖音中的《疯狂水世界》；已开着的游戏请退出后重新进入。');
       io.log('正在等待登录样本，Ctrl+C 可停止并还原设置。');
     }
@@ -218,6 +247,10 @@ export async function main(argv = process.argv.slice(2), dependencies = {}) {
       io.log(result.message);
       exitCode = result.code;
     } else {
+      if (stage === '检查本地采集端口' || stage === '启动本地采集代理') {
+        const message = proxyPortFailure(port, error.code);
+        if (message) io.error(message);
+      }
       if (['CW_MISSING_CA_FILE', 'CW_CA_TRUST', 'CW_CA_VIEW'].includes(error.code)) io.error(error.message);
       io.error(`${stage}失败，正在还原本次系统改动。`);
       exitCode = 1;
@@ -244,21 +277,29 @@ export async function main(argv = process.argv.slice(2), dependencies = {}) {
     if (removeCa) {
       let removed = false;
       try {
-        if (ca.isInstalled()) ca.uninstallCa();
-        if (ca.isInstalled()) throw new Error('CA removal verification');
+        const thumbprint = record?.ca.thumbprint;
+        if (ca.isInstalled(thumbprint)) ca.uninstallCa(thumbprint);
+        if (ca.isInstalled(thumbprint)) throw new Error('CA removal verification');
+        record.ca.installAttempted = false;
+        record.ca.filesPending = record.ca.created && ca.caFingerprint?.() === record.ca.fingerprint;
+        persist();
         removed = true;
         io.log('本次安装的测试 CA 已移除。');
       } catch {
         cleanupFailed = true;
         io.error('本次测试 CA 移除失败，请运行 node tools/mitm-ca.mjs uninstall 并检查证书存储。');
       }
-      if (removed) {
+      if (removed && record.ca.filesPending) {
         try { ca.removeCaFiles?.(); io.log('本次生成的本地测试证书文件已清理。'); }
         catch {
           cleanupFailed = true;
           io.error('本地测试证书文件清理失败，请手动删除项目的 certificates 目录。');
         }
       }
+    }
+    if (record && !cleanupFailed) {
+      try { journal.clear(); }
+      catch { cleanupFailed = true; io.error('采集恢复记录清理失败，请运行 node tools/start-console.mjs recover。'); }
     }
     if (releaseLock) await releaseLock();
     for (const [event, handler] of handlers) runtime.removeListener(event, handler);

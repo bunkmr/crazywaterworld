@@ -16,22 +16,26 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { SERVER, assetUrl } from '../tools/sync-art.mjs';
+import { activeResources } from './resource-store.mjs';
 import { randomUUID, createHash } from 'node:crypto';
 import { normalize } from './worlds.mjs';
-import { residentFilter, resourceReserve, worldPreferenceEnabled, worldActionAllowed, exactAutomationId, AutomationSkip, createActionGuard } from './automation-policy.mjs';
+import { upgradeReason } from './building-upgrade-log.mjs';
+import { linkOperationResult } from './operation-log.mjs';
+import { residentFilter, residentOrderStockWarning, resourceReserve, worldPreferenceEnabled, worldActionAllowed, factoryItemSpeedEnabled, exactAutomationId, AutomationSkip, createActionGuard } from './automation-policy.mjs';
 import { readWeekOrder } from './activities.mjs';
 import { RESOURCE, displayMaterial } from './config.mjs';
+import { captureFarmMaterialState, farmInventory, settleFarmMaterialState } from './farm-planting.mjs';
+import { runFactoryProductionBatch, confirmFactoryProductionBeforeHarvest } from './factory-production.mjs';
+import { readOrderReservedStock } from './order-reservations.mjs';
+import { activityProductionEnabled } from './activity-automation.mjs';
+import { createProductionEligibility, factoryRecipeAvailability, factoryRecipeCosts, insertionRecipeReady } from './production-eligibility.mjs';
+import { nativeMaterialReceipts, simulateNativeFactoryStarts, simulatedFactoryQueueKey } from './factory-native-simulation.mjs';
+import { createFactoryDispatch, shortFactoryFeed } from './factory-dispatch.mjs';
+import { factoryInsertions } from './factory-insert-store.mjs';
+import { insertionYieldsToProduction } from './factory-insertion-queue.mjs';
+import { commitFactoryLane, createProductionTiming, nextFactoryLane, observedProductionDurations, observedProductionHeroes } from './production-timing.mjs';
 
-// 与客户端FactoryUtil一致：活动工坊只使用服务器limitTimeItem开放窗口。
-export function factoryRecipeAvailability(recipe, festivals, now) {
-  if (!recipe) return {allowed:false,reason:'配方未确认',signature:'missing'};
-  if (!recipe.limitType && recipe.buildType!=='活动工厂') return {allowed:true,signature:'ordinary'};
-  if (!Array.isArray(festivals)) return {allowed:false,reason:'活动配方开放状态未同步',signature:'unknown'};
-  const windows=festivals.flatMap(event=>(event.festivalData?.limitTimeItem??[]).filter(row=>row.item===recipe.limitType).map(row=>({item:row.item,openTime:row.openTime,closeTime:row.closeTime})));
-  const valid=windows.filter(w=>Number.isSafeInteger(w.openTime)&&Number.isSafeInteger(w.closeTime)&&w.openTime>0&&w.closeTime>=w.openTime);
-  const allowed=valid.some(w=>w.openTime<=now&&now<=w.closeTime);
-  return {allowed,reason:allowed?'':'当前活动未开放此配方',signature:JSON.stringify(valid)};
-}
+export { factoryRecipeAvailability, factoryRecipeCosts };
 const factoryFailures = new WeakMap();
 
 export const SPEED_UP_ITEM = '加速器';
@@ -42,6 +46,179 @@ const POPULATION_PARAM = '初始人口上限';
 
 function rowsOf(config, name) {
   return config?.tables?.[name]?.data ?? [];
+}
+
+export function inventoryStockRows(survey, config) {
+  const stock = new Map(survey.stock);
+  const categories = new Map(rowsOf(config, 'ResourceCfg').map(row => [row.id, '基础资源']));
+  const limits = new Map();
+  for (const { id, type } of rowsOf(config, 'ItemCfg')) {
+    categories.set(id, type);
+    if (type === '原料' && Number.isSafeInteger(survey.rawMaterialCap) && survey.rawMaterialCap > 0) {
+      limits.set(id, { cap: survey.rawMaterialCap });
+    }
+  }
+  for (const { id, recoverMax } of rowsOf(config, 'ResourceRecoverCfg')) {
+    if (Number.isSafeInteger(recoverMax) && recoverMax > 0) limits.set(id, { cap: recoverMax, capKind: 'recovery' });
+  }
+  if (Number.isSafeInteger(survey.stockCap) && survey.stockCap > 0) {
+    const availableProducts = new Set();
+    const recordProduct = (id, cap, unlocked) => {
+      limits.set(id, { cap });
+      if (unlocked) {
+        availableProducts.add(id);
+        // A complete bag omits depleted items. Never infer zero from a failed read.
+        if (survey.stockKnown && !stock.has(id)) stock.set(id, 0);
+      }
+    };
+    for (const recipe of rowsOf(config, 'BuildingProduceCfg')) {
+      const unlocked = survey.factories.some(b => b.type === recipe.buildType && b.level > 0 && b.level >= recipe.unlockLevel)
+        && factoryRecipeAvailability(recipe, survey.festivals, survey.serverNow).allowed;
+      recordProduct(recipe.itemId, survey.stockCap, unlocked);
+    }
+    const hasFarm = survey.buildings.some(b => b.type === '农田' && b.level > 0);
+    for (const crop of rowsOf(config, 'FarmlandPlantCfg')) {
+      const seed = crop.material?.[0];
+      recordProduct(crop.id, survey.stockCap * 5, hasFarm && (availableProducts.has(seed) || stock.get(seed) > 0));
+    }
+  }
+  return Array.from(stock, ([id, num]) => ({
+    id, num, category: categories.get(id) || '其他', ...limits.get(id),
+  })).filter(row => row.num > 0 || (row.cap && row.num === 0
+    && (row.capKind === 'recovery' ? survey.resourceStockKnown : survey.stockKnown)))
+    .sort((a, b) => b.num - a.num);
+}
+
+// Bind a click to the displayed recipe and actual factory state. Including
+// finished products also invalidates old clicks when a new job finishes instantly.
+export function factoryProductionKey(player, building, recipe) {
+  const { factoryQ, finishedProducts } = building.factory;
+  return createHash('sha256').update(JSON.stringify([
+    exactAutomationId(player?.worldId), exactAutomationId(player?.playerId), building.buildingId, building.level,
+    factoryQ.map(job => [job.idx ?? 0, job.productId, job.finishTime ?? 0]),
+    finishedProducts.map(item => [item.id, item.num]), recipe.itemId, recipe.costItem,
+  ])).digest('hex').slice(0, 24);
+}
+
+export function factoryIncomingStock(factories) {
+  const incoming = new Map();
+  const add = (id, num) => incoming.set(id, (incoming.get(id) ?? 0) + num);
+  for (const { factory } of factories) {
+    for (const job of factory.factoryQ ?? []) add(job.productId, 1);
+    for (const item of factory.finishedProducts ?? []) add(item.id, Number(item.num));
+  }
+  return incoming;
+}
+
+export function manualFactoryProducts(building, survey, config, incoming) {
+  if (!building.level || !Array.isArray(building.factory.factoryQ) || !Array.isArray(building.factory.finishedProducts)
+    || building.factory.factoryQ.length >= survey.factorySlots) return [];
+  const products = [];
+  for (const recipe of rowsOf(config, 'BuildingProduceCfg')) {
+    if (recipe.buildType !== building.type || !Number.isSafeInteger(recipe.unlockLevel) || recipe.unlockLevel > building.level
+      || !factoryRecipeAvailability(recipe, survey.festivals, survey.serverNow).allowed) continue;
+    const costs = factoryRecipeCosts(recipe);
+    if (!costs) continue;
+    const inputs = costs.map(({ id, num }) => ({ id, name: displayMaterial(config, id), num,
+      owned: survey.stockKnown ? survey.have(id) : null }));
+    let reason = '';
+    if (!survey.stockKnown || !survey.stockCap) reason = '库存未同步';
+    else if (survey.have(recipe.itemId) + (incoming.get(recipe.itemId) ?? 0) >= survey.stockCap) reason = '成品已达存量上限';
+    else if (inputs.some(input => input.owned < input.num)) reason = '原料不足';
+    products.push({ productId: recipe.itemId, name: displayMaterial(config, recipe.itemId), inputs, reason,
+      seconds: recipe.produceTime, productionKey: factoryProductionKey(survey.player, building, recipe) });
+  }
+  return products;
+}
+
+// 自动生产只按建筑等级和配方开放状态列出产物；队列是否已满、成品是否满仓
+// 都不影响游戏内更换自动生产对象，所以这里不能复用 manualFactoryProducts。
+export function autoFactoryProducts(building, survey, config) {
+  if (!building.level || !building.type) return [];
+  const products = [];
+  for (const recipe of rowsOf(config, 'BuildingProduceCfg')) {
+    if (recipe.buildType !== building.type || !Number.isSafeInteger(recipe.unlockLevel) || recipe.unlockLevel > building.level
+      || !factoryRecipeAvailability(recipe, survey.festivals, survey.serverNow).allowed) continue;
+    const costs = factoryRecipeCosts(recipe);
+    if (!costs) continue;
+    const inputs = costs.map(({ id, num }) => ({ id, name: displayMaterial(config, id), num,
+      owned: survey.stockKnown ? survey.have(id) : null }));
+    let reason = '';
+    if (!survey.stockKnown || !survey.stockCap) reason = '库存未同步';
+    else if (survey.have(recipe.itemId) >= survey.stockCap) reason = '成品已达存量上限';
+    else if (inputs.some(input => input.owned < input.num)) reason = '原料不足';
+    products.push({ productId: recipe.itemId, name: displayMaterial(config, recipe.itemId), inputs, reason,
+      seconds: recipe.produceTime });
+  }
+  return products;
+}
+
+const lastNativeProducts = new WeakMap();
+
+function nativeFactoryIdentity(player, buildingId) {
+  return JSON.stringify([exactAutomationId(player?.worldId), exactAutomationId(player?.playerId), buildingId]);
+}
+
+export function nativeFactoryControl(client, building, survey, config, preferred) {
+  const identity = nativeFactoryIdentity(survey.player, building.buildingId);
+  const current = building.factory.autoProductId || null;
+  const entitled = survey.autoProduceForever === true || survey.autoProduceEndTime > survey.serverNow;
+  const on = !!current && entitled;
+  const recipes = rowsOf(config, 'BuildingProduceCfg').filter(row => row.buildType === building.type && building.level > 0
+    && row.unlockLevel <= building.level && factoryRecipeAvailability(row, survey.festivals, survey.serverNow).allowed);
+  const unlocked = new Set(recipes.map(row => row.itemId));
+  const queue = building.factory.factoryQ ?? [];
+  const productId = on ? current : [preferred, lastNativeProducts.get(client)?.get(identity), current,
+    ...queue.filter(job => job.finishTime > survey.serverNow).map(job => job.productId),
+    ...queue.map(job => job.productId), recipes[0]?.itemId].find(id => unlocked.has(id)) ?? null;
+  return { on, productId, name: productId ? displayMaterial(config, productId) : null,
+    key: createHash('sha256').update(JSON.stringify([identity, current, on])).digest('hex').slice(0, 24),
+    reason: !entitled ? '游戏原生自动生产权益未开启或已到期' : !productId ? '当前没有可用的自动生产配方' : '' };
+}
+
+export async function toggleNativeFactory(client, protocol, target, { player, enabled, config }) {
+  const { buildingId, productId, on, key } = target;
+  if (typeof on !== 'boolean' || typeof buildingId !== 'string' || !buildingId || typeof productId !== 'string'
+    || !productId || typeof key !== 'string') throw new Error('请刷新后重新选择工厂');
+  const request = on ? 'SetFactoryAutoProduceRequest' : 'CancelFactoryAutoProduceRequest';
+  if (!protocol[request] || !protocol.OnWaterRequest || !protocol.OnWaterResponse) throw new Error('当前协议不支持切换工厂自动生产');
+  const check = () => { if (!player || !enabled()) throw new Error('账号状态已变化，请刷新建筑一览'); };
+  const now = () => Math.floor((Date.now() + (client.serverClockOffsetMs || 0)) / 1000);
+  const type = makeTypeResolver(config)(buildingId);
+  const read = async () => {
+    check();
+    const water = normalize(await client.request('OnWaterRequest', {}, 'OnWaterResponse'));
+    check();
+    const building = water.building?.find(b => b.buildingId === buildingId);
+    if (!building?.factory || !building.level) throw new Error('工厂状态未同步，请刷新建筑一览');
+    return { current: building.factory.autoProductId || null, expires: water.autoProduceForever ? Infinity : water.autoProduceEndTime || 0,
+      control: nativeFactoryControl(client, { ...building, type }, { ...water, player, festivals:client.festivals, serverNow:now() }, config, productId) };
+  };
+  const matches = state => on ? state.control.on && state.current === productId : !state.current;
+  const before = await read();
+  const label = on ? '已开启原生自动生产' : '已关闭原生自动生产';
+  if (matches(before)) return { confirmed:true, label, control:before.control };
+  if (before.control.reason) throw new Error(before.control.reason);
+  if (key !== before.control.key || before.control.on === on || before.control.productId !== productId) {
+    throw new Error('工厂状态或配方已变化，请刷新后重试');
+  }
+  await client.sendWatch(request, on ? { buildingId, productId } : { buildingId }, { beforeSend() {
+    check();
+    if (before.expires <= now()) throw new Error('游戏原生自动生产权益已到期');
+  } });
+  let after;
+  try {
+    after = await read();
+  } catch {
+    check();
+    return { confirmed:false, label:'切换已提交，游戏状态待同步' };
+  }
+  if (!matches(after)) return { confirmed:false, label:'切换已提交，游戏状态待同步', control:after.control };
+  if (!on) {
+    if (!lastNativeProducts.has(client)) lastNativeProducts.set(client, new Map());
+    lastNativeProducts.get(client).set(nativeFactoryIdentity(player, buildingId), before.current);
+  }
+  return { confirmed:true, label, control:after.control };
 }
 
 // 这些常量散在几张 param 表里（人口/存量在 GameParamCfg，制造位在 BuildingProduceParamCfg），
@@ -71,18 +248,19 @@ function sumEffect(effect, name) {
 
 // <序号><可选字母><建筑类型> 里抠出类型：取能匹配上的最长后缀。
 export function makeTypeResolver(config) {
+  const plots = new Map(rowsOf(config, 'BuildingUnlockCfg').map(r => [r.buildingId, r.buildingType]));
   const types = [...new Set(rowsOf(config, 'BuildingCfg').map((r) => r.buildingType))]
     .sort((a, b) => b.length - a.length);
-  return (buildingId) => types.find((type) => buildingId.endsWith(type)) ?? null;
+  return (buildingId) => plots.get(buildingId) ?? types.find((type) => buildingId.endsWith(type)) ?? null;
 }
 
 export function displayBuilding(config, building) {
   const { buildingId, type } = building;
   const name = rowsOf(config, 'BuildingCfg').find(row => row.buildingType === type)?.name || type;
-  if (!name) return buildingId;
-  const prefix = buildingId.endsWith(type) ? buildingId.slice(0, -type.length) : '';
-  const hasPeers = rowsOf(config, 'BuildingUnlockCfg').some(row => row.buildingType === type && row.buildingId !== buildingId);
-  return hasPeers && /^\d+$/.test(prefix) ? `${name}（${prefix} 号）` : name;
+  const match = /^(\d+)(\D.*)$/.exec(buildingId ?? '');
+  if (!match) return name || buildingId;
+  const [, number, rawType] = match;
+  return (rawType === type ? name : rawType) + '-' + number;
 }
 
 function durationText(seconds) {
@@ -162,7 +340,8 @@ function rememberResidentOrders(session, orders) {
 }
 
 // 只读探测：一次拉齐海面状态、库存、资源田、舰队。
-export async function surveyWorld(client, protocol, { config = null, player = null, includeWeekOrder = true, includeCargo = false, ordersOnly = false, timeout = 8000 } = {}) {
+export async function surveyWorld(client, protocol, { config = null, player = null, includeWeekOrder = true, includeCargo = false,
+  ordersOnly = false, includeProductionTiming = true, includeInventoryCaps = false, timeout = 8000 } = {}) {
   const get = async (name) => {
     const responseName = `${name.slice(0, -7)}Response`;
     if (!protocol[name] || !protocol[responseName]) return null;
@@ -179,6 +358,10 @@ export async function surveyWorld(client, protocol, { config = null, player = nu
   };
 
   const orderSession = trackResidentOrders(client);
+  let farmState;
+  // A later round may only harvest, with no new spending to invoke the guard.
+  // Capture old attempts before the ordered world/inventory reads below.
+  try { if (player) farmState = captureFarmMaterialState(player); } catch { /* Incomplete preview identity cannot settle writes. */ }
   const water = await get('OnWaterRequest');
   if (!water) throw new Error('拿不到 OnWaterResponse，无法探测海面');
   const orderKeys = rememberResidentOrders(orderSession, water.workerOrder ?? []);
@@ -188,6 +371,10 @@ export async function surveyWorld(client, protocol, { config = null, player = nu
     ordersOnly ? null : get('MyResFieldsRequest'),
     ordersOnly ? null : get('MyFleetsRequest'),
   ]);
+  if (farmState) {
+    try { settleFarmMaterialState(player, { ...farmState, water }, farmInventory(itemList)); }
+    catch { /* A partial snapshot keeps the original seed and plot reservation. */ }
+  }
 
   // 道具和资源合到一张库存表里，消耗项的 id 有的是道具名（木材）、有的是资源名（GOLD）。
   const stock = new Map();
@@ -219,6 +406,7 @@ export async function surveyWorld(client, protocol, { config = null, player = nu
       buildingId,
       type,
       level,
+      skinId: raw.skinId ?? null,
       farm: raw.farm ?? null,
       factory: raw.factory ?? null,
       petBreed: raw.petBreed ?? null,
@@ -257,7 +445,8 @@ export async function surveyWorld(client, protocol, { config = null, player = nu
     let rewardExp = null;
     if (raw.isSpecial) {
       const row = specOrderCfg.get(raw.textId) ?? specOrderCfg.get(String(raw.textId));
-      rewardExp = Number((row?.reward ?? []).find((x) => x[0] === 'EXP')?.[1] ?? 0) || null;
+      const exp = (row?.reward ?? []).find((x) => x[0] === 'EXP')?.[1];
+      rewardExp = exp == null ? null : Number(exp);
     } else {
       let total = 0;
       let known = requirements.length > 0;
@@ -295,10 +484,11 @@ export async function surveyWorld(client, protocol, { config = null, player = nu
 
   let weekOrder = new Map();
   const cargoOrder = new Map();
+  const cargoOrders = [];
   const stockKnown = Array.isArray(itemList?.items) && itemList.items.every(item =>
     (item?.itemId || item?.id) && Number.isSafeInteger(item.num ?? item.count ?? 0) && (item.num ?? item.count ?? 0) >= 0);
   let orderCheckError = !stockKnown ? '未能读取仓库库存' : includeWeekOrder &&
-    (!protocol.WeekInfoRequest || !protocol.WeekOrderInfoRequest) ? '无法确认周订单预留' : '';
+    (!protocol.WeekInfoRequest || !protocol.WeekOrderInfoRequest) ? '无法确认商人订单预留' : '';
   if (includeCargo && !player?.level) orderCheckError = '无法确认贸易港的开放状态';
   if (includeWeekOrder && itemList && protocol.WeekInfoRequest && protocol.WeekOrderInfoRequest) {
     try {
@@ -315,26 +505,52 @@ export async function surveyWorld(client, protocol, { config = null, player = nu
         }
         for (const ship of ordersKnown ? ships.ship : []) {
           if ((ship.status ?? 0) !== 0) continue;
+          const requirements = [];
           for (const { filled, asset } of ship.orderItem ?? []) {
-            if (!filled && asset?.num > 0) cargoOrder.set(asset.id, (cargoOrder.get(asset.id) ?? 0) + Number(asset.num));
+            if (!filled && asset?.num > 0) {
+              cargoOrder.set(asset.id, (cargoOrder.get(asset.id) ?? 0) + Number(asset.num));
+              requirements.push({ id: asset.id, num: Number(asset.num) });
+            }
           }
+          cargoOrders.push({ requirements });
         }
       }
     } catch (error) {
-      notes.push('本轮未能读取周订单：' + error.message);
-      orderCheckError = '未能确认周订单预留';
+      notes.push('本轮未能读取商人订单：' + error.message);
+      orderCheckError = '未能确认商人订单预留';
     }
   }
   const factories = buildings.filter((b) => b.factory);
+  const slots = paramOf(config, SLOTS_PARAM);
+  const secondLaneConfigured = rowsOf(config, 'MonthCardCfg').some(row =>
+    Array.isArray(row.effectList) && row.effectList.some(effect => effect?.[0] === '第二生产位' && effect[1] > 0));
+  const readTiming = includeProductionTiming && !ordersOnly && factories.some(b =>
+    b.level > 0 && Array.isArray(b.factory.factoryQ) && slots > b.factory.factoryQ.length
+    && rowsOf(config, 'BuildingProduceCfg').some(recipe => recipe.buildType === b.type));
+  const monthCards = readTiming && secondLaneConfigured ? await get('MonthCardRequest') : null;
+  const serverClock = () => Math.floor((Date.now() + (client.serverClockOffsetMs || 0)) / 1000);
+  const effects = (includeInventoryCaps && !ordersOnly) || readTiming ? await get('GameEffectRequest') : null;
+  const heroes = readTiming && rowsOf(config, 'HeroSkillCfg').length
+    ? observedProductionHeroes(client) ?? (await get('AllHeroRequest'))?.heroes : null;
+  // RAW_MATERIAL_UPPER_BOUND is the account's current per-material capacity, including bonuses.
+  const rawMaterialCap = Array.isArray(effects?.effects) ? effects.effects.find(effect => effect?.id === 16)?.value : null;
+  const baseOrderLimit = rowsOf(config, 'OrderParamCfg').find(row => row.paramName === '订单每日上限')?.paramValue;
+  // WORKER_ORDER_INC (18) adds to the configured limit. An absent effect in a full list means zero bonus.
+  const orderBonus = Array.isArray(effects?.effects) ? effects.effects.find(effect => effect?.id === 18)?.value ?? 0 : null;
   const resFieldInfo = resFields?.info ?? null;
   const vip = rowsOf(config, 'VipLevelCfg').find(row => row.level === player?.vip?.vipLevel);
   const stockBonus = Number(vip?.effects?.find(([effect]) => effect === '加工品存量上限')?.[1] ?? 0);
+  const baseStockCap = paramOf(config, STOCK_PARAM);
 
   return {
     now: Math.floor(Date.now() / 1000),
-    serverNow: Math.floor((Date.now() + (client.serverClockOffsetMs || 0)) / 1000),
+    serverNow: serverClock(),
     player,
     stock,
+    stockKnown,
+    factoryInsertions: factoryInsertions(player),
+    resourceStockKnown: Array.isArray(resourceList?.list) && resourceList.list.every(entry =>
+      Number.isSafeInteger(entry?.res) && Number.isSafeInteger(entry.amount) && entry.amount >= 0),
     have,
     buildings,
     factories,
@@ -342,7 +558,10 @@ export async function surveyWorld(client, protocol, { config = null, player = nu
     orderCheckError,
     weekOrder,
     cargoOrder,
-    orderOfTheDay: water.orderOfTheDay ?? { orderNum: 0, rewardedNum: 0 },
+    cargoOrders,
+    orderOfTheDay: water.orderOfTheDay ?? null,
+    residentOrderLimit: Number.isSafeInteger(baseOrderLimit) && baseOrderLimit > 0 && Number.isSafeInteger(orderBonus) && orderBonus >= 0
+      ? baseOrderLimit + orderBonus : null,
     autoProduceEndTime: water.autoProduceEndTime ?? 0,
     autoProduceForever: water.autoProduceForever === true,
     festivals: Array.isArray(client.festivals)?normalize(client.festivals):null,
@@ -356,12 +575,99 @@ export async function surveyWorld(client, protocol, { config = null, player = nu
     fishingLevel: water.fishingLevel ?? null,
     salvageLevel: water.salvageLevel ?? null,
     divingLevel: water.divingLevel ?? null,
-    stockCap: paramOf(config, STOCK_PARAM) + stockBonus,
-    factorySlots: paramOf(config, SLOTS_PARAM),
+    stockCap: baseStockCap > 0 ? baseStockCap + stockBonus : 0,
+    rawMaterialCap,
+    factorySlots: slots,
+    productionTiming: { monthCards, effects, heroes, observedDurations: observedProductionDurations(client) },
     resFields: resFieldInfo ? normalize(resFieldInfo) : null,
     fleets: fleets ? normalize(fleets.fleets ?? []) : null,
     worldOpenLevel: rowsOf(config, 'ModuleOpenCfg').find(r => r.moduleId === '世界')?.playerLevel,
     notes,
+  };
+}
+
+// Equal durations are interchangeable only when their downstream work is too.
+function* factoryJobOrders(batch) {
+  if (batch.length <= 1) { yield batch; return; }
+  const seen = new Set();
+  for (const job of batch) {
+    const key = job.handoff ? job.recipe.itemId : job.seconds;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    for (const rest of factoryJobOrders(batch.filter(other => other !== job))) yield [job, ...rest];
+  }
+}
+
+// Keep all material reservations and the selected quantities. Within one
+// demand priority, a long job may finish sooner if it starts beside a short one.
+function orderFactoryJobs(jobs, building, timing, queueState, handoffs) {
+  const original = jobs.map(job => job.step);
+  if (jobs.length < 2 || !jobs.some(job => job.step.demandDriven) || jobs.some(job => job.step.needsConfirmedBorrow)) return original;
+  const { lanes, finishes: initial, missing } = queueState;
+  if ((lanes.count < 2 && !handoffs) || missing.length) return original;
+  const timed = jobs.map(job => ({ ...job, handoff: handoffs?.get(job.recipe), seconds: timing.factory(job.recipe, { building }).seconds }));
+  if (timed.some(job => !job.seconds)) return original;
+
+  let finishes = initial;
+  const ordered = [];
+  function simulate(batch) {
+    const available = [...finishes];
+    const downstream = new Map();
+    let done = 0, total = 0;
+    for (const job of batch) {
+      const lane = nextFactoryLane(available, lanes.expiresAt, job.seconds);
+      commitFactoryLane(available, lane);
+      let end = lane.finish;
+      if (job.handoff) {
+        const { building, ready, seconds } = job.handoff;
+        end = Math.max(end, downstream.get(building) ?? ready) + seconds;
+        downstream.set(building, end);
+      }
+      done = Math.max(done, end);
+      total += end;
+    }
+    return { batch, available, done, total };
+  }
+  for (let start = 0; start < timed.length;) {
+    let end = start + 1;
+    while (end < timed.length && timed[end].priority === timed[start].priority) end++;
+    const batch = timed.slice(start, end);
+    let best = simulate(batch);
+    if (batch.length > 1 && batch.every(job => job.step.demandDriven)) {
+      // The game's six slots bound this search to 720 orders. Keep a bounded
+      // fallback if a future config raises the queue limit.
+      const candidates = batch.length <= 6 ? factoryJobOrders(batch) : [[...batch].sort((a, b) => b.seconds - a.seconds)];
+      for (const candidate of candidates) {
+        const result = simulate(candidate);
+        if (result.done < best.done || handoffs && result.done === best.done && result.total < best.total) best = result;
+      }
+    }
+    ordered.push(...best.batch.map(job => job.step));
+    finishes = best.available;
+    start = end;
+  }
+  return ordered;
+}
+
+export function manualResidentOrderDecision(survey, order, config) {
+  if (!order.orderKey) return { status: 'unknown', reason: '无法确认这条居民订单，请刷新后再试' };
+  if (order.refreshTime) return { status: 'refreshing', reason: '订单刷新中，等待新需求' };
+  if (!order.requirements.length || order.requirements.some(r => !r.id || !Number.isSafeInteger(r.num) || r.num <= 0)) {
+    return { status: 'unknown', reason: '尚未收到完整订单需求' };
+  }
+  const warning = residentOrderStockWarning(survey.stockKnown ? survey.stock : null, order.requirements, config);
+  return { status: 'ready', reason: warning || '手动提交这张订单，由游戏确认交付结果' };
+}
+
+function residentDeliveryAction(order, orderOfTheDay, weeklyBorrowed = [], borrowedText = '') {
+  const label = `交付${order.workerName || '未知居民'}的订单 #${order.index}`;
+  return {
+    kind: 'finishOrder', request: 'FinishWorkerOrderRequest', response: 'FinishWorkerOrderResponse',
+    body: { index: order.index }, costs: order.requirements,
+    counters: { residentOrders: 1 }, counterMinimums: { residentOrders: Number(orderOfTheDay?.orderNum ?? 0) },
+    orderKey: order.orderKey, requirements: order.requirements, workerId: order.workerId, textId: order.textId,
+    weeklyBorrowed,
+    label: label + (order.rewardExp == null ? '' : `（经验 ${order.rewardExp}）`) + (borrowedText ? '；商人订单待补 ' + borrowedText : ''),
   };
 }
 
@@ -374,13 +680,23 @@ export function planWorld(survey, {
   maxUpgrades = Infinity,
   enabled: taskEnabled = () => true,
   settings = null,
+  blockedCollectionTypes = settings?.factory?.blockedCollectionTypes,
   usage = { counters: {} },
   extraDemand = [],
+  reserveFactoryInputs = false,
+  factoryWaitHistory,
+  checkShortFeeds = true,
 } = {}) {
   const { now, have } = survey;
-  const enabled = kind => taskEnabled(kind) && worldPreferenceEnabled(settings, kind);
+  // 规划是同步的。运行时检查可能读取磁盘，每种动作在本次规划中只查询一次。
+  const enabledKinds = new Map();
+  const enabled = kind => {
+    if (!enabledKinds.has(kind)) enabledKinds.set(kind, worldPreferenceEnabled(settings, kind) && taskEnabled(kind));
+    return enabledKinds.get(kind);
+  };
   const blockedBuilding = b => !!settings?.building.disabledTypes.some(id => id === b.type || id === b.buildingId);
   const blockedFactory = b => !!settings?.factory.disabledTypes.some(id => id === b.type || id === b.buildingId);
+  const canCollect = b => !blockedCollectionTypes?.length || !blockedCollectionTypes.includes(b.type ?? b.buildingId.replace(/^\d+/, ''));
   if (settings) maxUpgrades = settings.building.maxUpgrades;
   const name = id => displayMaterial(config, id);
   const buildingName = b => displayBuilding(config, b);
@@ -392,28 +708,99 @@ export function planWorld(survey, {
   const markHarvest = (id, num) => dueHarvest.set(id, (dueHarvest.get(id) ?? 0) + num);
   const reserve = (id, num) => reserved.set(id, (reserved.get(id) ?? 0) + Number(num ?? 0));
   const free = (id) => have(id) - (reserved.get(id) ?? 0) - resourceReserve(settings, id);
+  const productionEligibility = worldProductionEligibility(survey, config, settings);
+  const skipReason = blockers => '已跳过排产，缺少材料 ' + blockers.map(block => name(block.itemId) + ' · ' + block.reason).join('，');
 
-  // 给手动交周订单留出已有库存，在产和待收的成品也计入缺口。
+  // 给手动交商人订单留出已有库存，在产和待收的成品也计入缺口。
   const weeklyGap = new Map();
   const weeklyHeld = new Map();
   const borrowedTotals = new Map();
-  const weeklyNeeds = [...(survey.weekOrder ?? [])];
+  const weeklyRequirements = activityProductionEnabled(settings, 'merchant') ? [...(survey.weekOrder ?? [])] : [];
+  const weeklyOrder = { source: 'merchant', requirements: weeklyRequirements.map(([id, num]) => ({ id, num })) };
+  const cargoOrders = (survey.cargoOrders ?? [{ requirements: [...(survey.cargoOrder ?? [])].map(([id, num]) => ({ id, num })) }])
+    .map(order => ({ ...order, source: 'cargo' }));
+  const orderPriority = settings?.factory?.demandPriority ?? ['merchant', 'cargo'];
+  const orderRank = source => orderPriority.includes(source) ? orderPriority.indexOf(source) : orderPriority.length;
+  const simulateNative = settings?.factory.strategy === 'nativeSimulation';
+  const smart = !simulateNative && settings?.factory.demandFirst === true;
+  const smartOrders = smart && (enabled('startProduce') || reserveFactoryInputs && worldPreferenceEnabled(settings, 'startProduce'));
+  const directOrders = [weeklyOrder, ...cargoOrders];
+  const cargoItems = new Set(cargoOrders.flatMap(order => order.requirements.map(item => item.id)));
+  const lastClaim = new Map();
+  for (const order of directOrders) for (const { id } of order.requirements) {
+    lastClaim.set(id, Math.max(lastClaim.get(id) ?? -1, orderRank(order.source)));
+  }
+  const lastRank = Math.max(-1, ...lastClaim.values());
+  const activityOrders = extraDemand.filter(order => activityProductionEnabled(settings, order.source));
+  // An independent guild order's explicit reservations are reconciled by settingDemands.
+  const earlyOrders = new Set(smartOrders ? activityOrders.filter(order => order.source !== 'factory' && !order.reserved?.length
+    && orderRank(order.source) < lastRank) : []);
+  const factoryInputs = new Map();
+  const isNative = b => b.factory.autoProductId && (survey.autoProduceForever || survey.autoProduceEndTime > (survey.serverNow ?? now));
+  const canSchedule = recipe => factoryRecipeAvailability(recipe, survey.festivals, survey.serverNow ?? now).allowed
+    && survey.factories.some(b => b.type === recipe.buildType && b.level > 0 && b.level >= recipe.unlockLevel && !blockedFactory(b)
+      && (isNative(b) ? settings.factory.cooperateNative : settings.factory.produce));
+  const selectedOrders = new Set(), skippedActivityOrders = new Set();
+  function claimFactoryInputs(order, batches) {
+    const rank = orderRank(order.source);
+    if (earlyOrders.has(order) && [...batches.keys()].some(recipe => !canSchedule(recipe))) return false;
+    let competing = false;
+    for (const [recipe, count] of batches) {
+      if (!canSchedule(recipe)) continue;
+      for (const [id, num] of recipe.costItem ?? []) {
+        if (rank >= (lastClaim.get(id) ?? -1)) continue;
+        if (!factoryInputs.has(order.source)) factoryInputs.set(order.source, new Map());
+        const inputs = factoryInputs.get(order.source);
+        inputs.set(id, (inputs.get(id) ?? 0) + num * count);
+        competing = true;
+      }
+    }
+    if (competing) selectedOrders.add(order);
+    return competing || !earlyOrders.has(order);
+  }
+  const candidates = [...directOrders, ...earlyOrders].sort((a, b) => orderRank(a.source) - orderRank(b.source));
+  for (const order of candidates) {
+    const acceptBatches = smartOrders && orderRank(order.source) < lastRank ? batches => claimFactoryInputs(order, batches) : undefined;
+    const blockers = productionEligibility(order.requirements, { reserve: true, acceptBatches });
+    if (blockers.length) {
+      const label = order.source === 'merchant' ? '不差钱商人 ' : order.source === 'cargo' ? '贸易港 ' : '';
+      notes.push(label + skipReason(blockers));
+      if (earlyOrders.has(order)) skippedActivityOrders.add(order);
+    } else if (!earlyOrders.has(order)) selectedOrders.add(order);
+  }
+  const productionOrders = directOrders.filter(order => selectedOrders.has(order));
+  const weeklyNeeds = selectedOrders.has(weeklyOrder) ? weeklyRequirements : [];
+  const cargoNeeds = new Map();
+  for (const order of cargoOrders.filter(order => selectedOrders.has(order))) {
+    for (const { id, num } of order.requirements) cargoNeeds.set(id, (cargoNeeds.get(id) ?? 0) + num);
+  }
   const weeklyIncomplete = !survey.orderCheckError && weeklyNeeds.every(([id, num]) => id && Number.isSafeInteger(num) && num > 0)
     && weeklyNeeds.some(([id, num]) => have(id) < num);
-  for (const [id, required] of weeklyNeeds) {
-    const held = Math.min(required, have(id));
-    if (held > 0) reserve(id, held);
-    weeklyHeld.set(id, held);
-    weeklyGap.set(id, required - held);
-  }
   const cargoGap = new Map();
   const cargoHeld = new Map();
-  for (const [id, required] of survey.cargoOrder ?? []) {
-    const held = Math.min(required, free(id));
-    reserve(id, held);
-    cargoHeld.set(id, held);
-    cargoGap.set(id, required - held);
+  const cargoLoadLimits = new Map();
+  const holders = [...new Set(['merchant', 'cargo', ...factoryInputs.keys()])];
+  if (factoryInputs.size) holders.sort((a, b) => orderRank(a) - orderRank(b));
+  for (const source of holders) {
+    const stockHeld = source === 'merchant' ? weeklyHeld : cargoHeld;
+    const stockGap = source === 'merchant' ? weeklyGap : cargoGap;
+    const needs = source === 'merchant' ? weeklyNeeds : source === 'cargo' ? cargoNeeds : [];
+    for (const [id, required] of needs) {
+      const held = Math.min(required, Math.max(0, free(id)));
+      reserve(id, held);
+      stockHeld.set(id, held);
+      stockGap.set(id, required - held);
+    }
+    for (const [id, requested] of factoryInputs.get(source) ?? []) {
+      const held = Math.min(requested, Math.max(0, free(id)));
+      factoryInputs.get(source).set(id, held);
+      reserve(id, held);
+      if (cargoItems.has(id) && orderRank(source) < orderRank('cargo')) cargoLoadLimits.set(id, 0);
+    }
   }
+  // Cargo rereads the bag after factory writes. Cap its share instead of
+  // subtracting inputs again from a balance that may already reflect the debit.
+  for (const id of cargoLoadLimits.keys()) cargoLoadLimits.set(id, cargoHeld.get(id) ?? 0);
   const incomingForResidents = new Map();
   const credit = (id, num) => {
     const weekly = Math.min(weeklyGap.get(id) ?? 0, num);
@@ -425,7 +812,7 @@ export function planWorld(survey, {
   const creditExistingProduction = () => {
     incomingForResidents.clear();
     for (const [id, required] of weeklyNeeds) weeklyGap.set(id, required - weeklyHeld.get(id));
-    for (const [id, required] of survey.cargoOrder ?? []) cargoGap.set(id, required - cargoHeld.get(id));
+    for (const [id, required] of cargoNeeds) cargoGap.set(id, required - cargoHeld.get(id));
     const addIncoming = (id, num) => incomingForResidents.set(id, (incomingForResidents.get(id) ?? 0) + credit(id, num));
     for (const { factory } of survey.factories) {
       for (const item of factory.finishedProducts ?? []) addIncoming(item.id, item.num);
@@ -436,9 +823,15 @@ export function planWorld(survey, {
   const initialWeeklyGap = new Map(weeklyGap);
 
   const factoryTargets = new Map();
-  if (enabled('weekFactory')) {
-    for (const [id, gap] of weeklyGap) {
-      if (gap <= 0) continue;
+  const merchantProduction = !settings || settings.factory.enabled && settings.factory.demandFirst
+    && (settings.factory.produce || settings.factory.cooperateNative) && settings.factory.demandPriority.includes('merchant');
+  if (merchantProduction && (enabled('build') || enabled('upgrade'))) {
+    // Ordinary construction can unlock a selected merchant recipe for a later round.
+    for (const [id, required] of weeklyRequirements) {
+      const incoming = survey.factories.reduce((total, { factory }) => total
+        + (factory.finishedProducts ?? []).filter(item => item.id === id).reduce((sum, item) => sum + Number(item.num), 0)
+        + (factory.factoryQ ?? []).filter(job => job.productId === id).length, 0);
+      if (have(id) + incoming >= required) continue;
       const target = weekFactoryInfo(config, id, survey.buildings);
       if (!target || target.level >= target.required) continue;
       if (blockedBuilding({ type: target.type, buildingId: target.buildingId }) || blockedFactory({ type: target.type, buildingId: target.buildingId })) continue;
@@ -447,7 +840,7 @@ export function planWorld(survey, {
   }
   // 1. 收成品：工厂走 GainFactoryProduce，非工厂建筑的囤积产物一次性批量收。
   for (const b of survey.factories) {
-    if (enabled('gainFactory') && (b.factory.finishedProducts ?? []).length > 0) {
+    if (enabled('gainFactory') && !survey.factoryInsertions?.[b.buildingId]?.flight && canCollect(b) && (b.factory.finishedProducts ?? []).length > 0) {
       for (const item of b.factory.finishedProducts) markHarvest(item.id, Number(item.num));
       actions.push({
         kind: 'gainFactory',
@@ -458,7 +851,7 @@ export function planWorld(survey, {
       });
     }
   }
-  const collectible = survey.buildings.filter((b) => !b.factory && b.product.length > 0);
+  const collectible = survey.buildings.filter(b => !b.factory && b.product.length > 0 && canCollect(b));
   if (enabled('collectProduct') && collectible.length > 0) {
     for (const b of collectible) for (const item of b.product) markHarvest(item.id, item.num);
     actions.push({
@@ -521,6 +914,12 @@ export function planWorld(survey, {
       notes.push(`${buildingName(b)} 建造要等级 ${row.playerLevel}，当前 ${survey.player?.level ?? 1}，先推主线`);
       continue;
     }
+    const effect = upgradeRow(config, b.type, 1)?.effect;
+    const gain = sumEffect(effect, '人口增加');
+    if (gain && plannedPopulation + gain > survey.maxPopulation) {
+      notes.push(`${buildingName(b)} 增加 ${gain} 人，需上限 ${plannedPopulation + gain}，当前上限 ${survey.maxPopulation}；先建指标建筑`);
+      continue;
+    }
     const consume = (row.consume ?? []).map(([id, n]) => ({ id, num: Number(n) }));
     if (!consume.every((c) => free(c.id) >= c.num)) {
       const missing = consume.filter(c => free(c.id) < c.num);
@@ -533,10 +932,12 @@ export function planWorld(survey, {
       notes.push(`${buildingName(b)} 建造材料不足（${short}），不买材料，等下一轮`);
       continue;
     }
-    const effect = upgradeRow(config, b.type, 1)?.effect;
-    builds.push({ building: b, row, consume, gain: sumEffect(effect, '人口增加'), capacity: sumEffect(effect, '人口上限') });
+    builds.push({ building: b, row, consume, gain, capacity: sumEffect(effect, '人口上限') });
   }
-  const upgradeReasons = [];
+  const upgradeChecks = [];
+  function upgradeBlocked(building, kind, fields) {
+    upgradeChecks.push({ id: building.buildingId, name: buildingName(building), kind, ...fields });
+  }
   const typeLevels = new Map();
   for (const b of survey.buildings) typeLevels.set(b.type, Math.max(typeLevels.get(b.type) ?? 0, b.level));
   let upgradeCount = 0;
@@ -572,7 +973,7 @@ export function planWorld(survey, {
       body: { buildingId: u.building.buildingId },
       costs: u.consume,
       label: `建造${buildingName(u.building)}（需要角色 ${u.row.playerLevel} 级）`
-        + (priorityPlots.has(u.building.buildingId) ? `，周订单需要 ${factoryTargets.get(u.building.type).required} 级` : '')
+        + (priorityPlots.has(u.building.buildingId) ? `，商人订单需要 ${factoryTargets.get(u.building.type).required} 级` : '')
         + (u.capacity ? `，竣工后人口上限 +${u.capacity}` : '')
         + (u.gain ? `，竣工后人口 +${u.gain}` : ''),
     });
@@ -583,7 +984,7 @@ export function planWorld(survey, {
     const crops = rowsOf(config, 'FarmlandPlantCfg');
     for (const plot of survey.buildings.filter(b => b.type === '农田' && b.level > 0 && !b.buildStartTime && !b.buildFinishTime)) {
       const crop = crops.find(r => r.id === plot.farm?.productId);
-      if (crop && plot.farm.ripeTime > 0 && plot.farm.ripeTime < (survey.serverNow ?? now)) {
+      if (crop && !survey.factoryInsertions?.[plot.buildingId]?.flight && canCollect(plot) && plot.farm.ripeTime > 0 && plot.farm.ripeTime < (survey.serverNow ?? now)) {
         markHarvest(crop.id, crop.produceNum);
         actions.push({ kind: 'farm', request: 'FarmHarvestRequest', response: 'FarmHarvestResponse',
           body: { buildingId: [plot.buildingId] }, label: '农田收获 ' + name(crop.id) });
@@ -593,7 +994,7 @@ export function planWorld(survey, {
   // 4. 交居民订单：材料齐就交；不齐时按开关决定要不要拒绝重刷。
   const lendable = id => {
     if (!weeklyIncomplete) return 0;
-    const cargoOverlap = Math.max(0, (survey.cargoOrder?.get(id) ?? 0) - (cargoHeld.get(id) ?? 0));
+    const cargoOverlap = Math.max(0, (cargoNeeds.get(id) ?? 0) - (cargoHeld.get(id) ?? 0));
     return Math.max(0, (weeklyHeld.get(id) ?? 0) - cargoOverlap);
   };
   let residentPlanned = 0;
@@ -638,34 +1039,22 @@ export function planWorld(survey, {
       if (!enabled('finishOrder')) { decision('disabled', '材料已齐，自动交居民订单未开启'); continue; }
       const weeklyBorrowed = shortages.map(({ id, canBorrow }) => ({ id, num: canBorrow }));
       const borrowedText = weeklyBorrowed.map(item => name(item.id) + ' ×' + item.num).join('、');
-      decision('ready', borrowedText ? '周订单尚缺材料，先交居民订单，周订单待补 ' + borrowedText : '材料已齐，可交单');
+      decision('ready', borrowedText ? '商人订单尚缺材料，先交居民订单，商人订单待补 ' + borrowedText : '材料已齐，可交单');
       for (const { id, num } of weeklyBorrowed) {
         weeklyHeld.set(id, weeklyHeld.get(id) - num);
         reserve(id, -num);
         borrowedTotals.set(id, (borrowedTotals.get(id) ?? 0) + num);
       }
       for (const r of order.requirements) reserve(r.id, r.num);
-      actions.push({
-        kind: 'finishOrder',
-        request: 'FinishWorkerOrderRequest',
-        response: 'FinishWorkerOrderResponse',
-        body: { index: order.index },
-        costs: order.requirements,
-        counters: { residentOrders: 1 },
-        counterMinimums: { residentOrders: Number(survey.orderOfTheDay?.orderNum ?? 0) },
-        weeklyBorrowed,
-        orderKey: order.orderKey, requirements: order.requirements, workerId: order.workerId, textId: order.textId,
-        label: `交付${label}${order.rewardExp == null ? '' : `（经验 ${order.rewardExp}）`}` +
-          (borrowedText ? '；周订单待补 ' + borrowedText : ''),
-      });
+      actions.push(residentDeliveryAction(order, survey.orderOfTheDay, weeklyBorrowed, borrowedText));
       residentPlanned++;
       continue;
     }
     const short = shortages.map(item => {
       const holds = [];
-      if (item.weeklyReserved) holds.push('周订单预留 ' + item.weeklyReserved);
+      if (item.weeklyReserved) holds.push('商人订单预留 ' + item.weeklyReserved);
       if (item.cargoReserved) holds.push('贸易港预留 ' + item.cargoReserved);
-      const cargoOverlap = Math.min(item.weeklyReserved, (survey.cargoOrder?.get(item.id) ?? 0) - item.cargoReserved);
+      const cargoOverlap = Math.min(item.weeklyReserved, (cargoNeeds.get(item.id) ?? 0) - item.cargoReserved);
       if (weeklyIncomplete && cargoOverlap > 0) holds.push('其中贸易港也需 ' + cargoOverlap);
       if (item.allocated) holds.push('本轮其他操作占用 ' + item.allocated);
       const limited = item.weeklyReserved > 0 && survey.stockCap > 0
@@ -673,12 +1062,12 @@ export function planWorld(survey, {
         && rowsOf(config, 'BuildingProduceCfg').some(row => row.itemId === item.id);
       return item.name + '需 ' + item.required + '，库存 ' + item.owned
         + (holds.length ? '（' + holds.join('、') + '）' : '')
-        + (item.canBorrow ? '，整单材料齐后可从周订单临时使用 ' + item.canBorrow : holds.length ? '，可用 ' + item.available : '')
+        + (item.canBorrow ? '，整单材料齐后可从商人订单临时使用 ' + item.canBorrow : holds.length ? '，可用 ' + item.available : '')
         + (item.missing ? '，缺 ' + item.missing : '')
         + (item.missing && limited ? '；加工品存量上限 ' + survey.stockCap : '');
     }).join('；');
     if (shortages.every(item => item.owned >= item.required)) {
-      const holdReason = !weeklyIncomplete && shortages.some(item => item.weeklyReserved) ? '周订单材料已齐，保留待玩家交单：' : '材料已预留：';
+      const holdReason = !weeklyIncomplete && shortages.some(item => item.weeklyReserved) ? '商人订单材料已齐，保留待玩家交单：' : '材料已预留：';
       decision('reserved', holdReason + short, shortages);
     } else if (enabled('finishOrder') && shortages.every(item => (dueHarvest.get(item.id) ?? 0) >= item.missing)) {
       decision('missing', '等待本轮收货后复查：' + short, shortages);
@@ -693,7 +1082,8 @@ export function planWorld(survey, {
         label: `拒绝${label}（材料不足：${short}）`,
       });
     } else {
-      decision('missing', '材料不足：' + short, shortages);
+      const blockers = productionEligibility(order.requirements);
+      decision(blockers.length ? 'productionSkipped' : 'missing', blockers.length ? skipReason(blockers) : '材料不足：' + short, shortages);
     }
   }
 
@@ -715,18 +1105,64 @@ export function planWorld(survey, {
     const unmet = b.level === 0 ? (row.condition ?? []).some(([id, lv]) => (levels.get(id) ?? 0) < lv)
       : (row.condition ?? []).some(([type, lv]) => (typeLevels.get(type) ?? 0) < lv);
     if (unmet) continue;
+    const effect = b.level === 0 ? upgradeRow(config, b.type, 1)?.effect : row.effect;
+    const gain = Math.max(0, sumEffect(effect, '人口增加') - (b.population ?? 0));
+    if (gain && plannedPopulation + gain > survey.maxPopulation) continue;
     const costs = (row.consume ?? []).map(([id, num]) => ({ id, num: Number(num) }));
     const missing = costs.filter(item => free(item.id) < item.num);
     if (missing.length && missing.every(item => craftable.has(item.id))) buildingSupplies.push({ source: 'building', requirements: costs });
   }
+  const independentSources = settings?.alliance?.enabled ? [
+    ...(settings.alliance.recruit && settings.alliance.recruitProduction ? ['guildRecruit'] : []),
+    ...(settings.guildShip?.enabled && settings.guildShip.produceMissing ? ['guildShip'] : []),
+  ] : [];
+  const demandPriority = settings ? [...new Set([...settings.factory.demandPriority, ...independentSources])] : [];
+  const speedQuota = new Map();
   const detailedNeeds = settings ? settingDemands(survey, config, [
-    { source: 'merchant', requirements: [...(survey.weekOrder ?? [])].map(([id, num]) => ({ id, num })) },
-    { source: 'cargo', requirements: [...(survey.cargoOrder ?? [])].map(([id, num]) => ({ id, num })) },
+    ...productionOrders,
     ...survey.orders.filter((order, i) => ['reserved', 'missing', 'disabled'].includes(orderDecisions[i]?.status))
       .map(order => ({ source: 'resident', requirements: order.requirements })),
     ...buildingSupplies,
-    ...extraDemand,
-  ], settings.factory.demandPriority) : null;
+    ...activityOrders.filter(order => !skippedActivityOrders.has(order)),
+  ], demandPriority, { settings, eligibility: productionEligibility, selectedOrders, speedQuota,
+    onSkip: (record, blockers) => notes.push(skipReason(blockers)) }) : null;
+  const productionNeeded = id => (detailedNeeds?.get(id)?.num ?? 0) > 0 && (settings?.factory.demandFirst ||
+    detailedNeeds.get(id).sources.some(source => independentSources.includes(source)));
+  const incoming = factoryIncomingStock(survey.factories);
+  const committedInputs = new Map();
+  // A forecast can hold completed demand in the warehouse; those units still take up space.
+  const warehouseCount = survey.warehouseCount ?? have;
+  const occupiedStock = id => warehouseCount(id) + (incoming.get(id) ?? 0) - (borrowedTotals.get(id) ?? 0);
+  const projectedStock = id => occupiedStock(id) - (committedInputs.get(id) ?? 0);
+  const roomForRecipe = row => Math.max(0, survey.stockCap - projectedStock(row.itemId));
+  const stockTarget = Math.min(settings?.factory.keepStock ?? survey.stockCap, survey.stockCap);
+  // The factory source is a stock target, including its expanded ingredients.
+  // It never grants the order-only exemption from the per-product waterline.
+  const itemOrderRank = id => {
+    if (!productionNeeded(id)) return Infinity;
+    const needs = detailedNeeds.get(id).productionBySource;
+    const rank = demandPriority.findIndex(source => source !== 'factory' && needs[source] > 0);
+    return rank < 0 ? Infinity : rank;
+  };
+  const orderNeedsProduction = id => Number.isFinite(itemOrderRank(id));
+  const stockIndex = demandPriority.indexOf('factory');
+  // With no lower tier, the existing spare-capacity pass already handles stock.
+  const stockRank = settings?.factory.demandFirst && stockIndex >= 0 && stockIndex < demandPriority.length - 1 ? stockIndex : Infinity;
+  const recipeRank = row => Math.min(itemOrderRank(row.itemId), projectedStock(row.itemId) < stockTarget ? stockRank : Infinity);
+  // The factory phase runs before pet feeding. Keep complete feed batches out
+  // of lower-priority recipes so stocking the factory cannot starve the pet.
+  const petRank = demandPriority.indexOf('petAdvance');
+  const feedStock = new Map();
+  if (smart && petRank >= 0 && activityProductionEnabled(settings, 'petAdvance')) {
+    for (const { requirements } of extraDemand.filter(row => row.source === 'petAdvance' && row.readyToFeed)) {
+      if (requirements.every(({ id, num }) => free(id) - (feedStock.get(id) ?? 0) >= num)) {
+        for (const { id, num } of requirements) feedStock.set(id, (feedStock.get(id) ?? 0) + num);
+      }
+    }
+  }
+  const assignedInputs = row => factoryInputs.get(demandPriority[itemOrderRank(row.itemId)]);
+  const recipeFree = (row, id) => Math.max(0, free(id) + (assignedInputs(row)?.get(id) ?? 0)
+    - (recipeRank(row) >= petRank ? feedStock.get(id) ?? 0 : 0));
   if(detailedNeeds)for(const crop of rowsOf(config,'FarmlandPlantCfg')) {const need=detailedNeeds.get(crop.id),seed=detailedNeeds.get(crop.material?.[0]);if(need?.num>0 && seed?.num>0)notes.push('生产依赖：缺'+name(crop.id)+' '+need.num+' → 缺'+name(crop.material[0])+' '+seed.num+' → 种子厂按需求补产'+(settings.factory.cooperateNative?'（已允许调整原生自动目标）':'（原生协同尚未开启）'));}
   if (enabled('farm') && settings && survey.autoFarming && (settings.farm.customPlant || !settings.farm.autoPlant)) {
     actions.push({ kind: 'farm', request: 'SetAutoFarmingRequest', response: null, body: { isOn: false }, label: '暂停游戏内自动种植，应用当前种植设置' });
@@ -748,6 +1184,7 @@ export function planWorld(survey, {
         notes.push(name(crop.id) + ' 订单缺 ' + shortage(crop.id) + '，种植需要' + name(crop.material[0]));
     }
     for (const b of plots.filter(b => !b.farm?.productId)) {
+      if (survey.factoryInsertions?.[b.buildingId]?.jobs?.length) continue;
       const choices = crops.filter(r => free(r.material[0]) >= r.material[1]
         && projected(r.id) < survey.stockCap * 5 && (custom ? custom.has(r.id) && shortage(r.id) > 0 : settings || !weeklyGap.has(r.id) || shortage(r.id) > 0));
       choices.sort((a, b) => (custom ? custom.get(a.id).priority - custom.get(b.id).priority : 0)
@@ -757,61 +1194,207 @@ export function planWorld(survey, {
       reserve(crop.material[0], crop.material[1]);
       const need = shortage(crop.id);
       planted.set(crop.id, (planted.get(crop.id) ?? 0) + crop.produceNum);
-      actions.push({ kind: 'farm', request: 'FarmPlantRequest', response: null,
+      actions.push({ kind: 'farm', request: 'FarmPlantRequest', response: 'OkResponse',
         body: { args: [{ buildingId: b.buildingId, productId: crop.id }] },
         costs: [{ id: crop.material[0], num: crop.material[1] }],
+        ...(!custom && need ? { demandSources: detailedNeeds?.get(crop.id)?.sources ?? [] } : {}),
         label: '农田播种 ' + name(crop.id) + (need ? '（订单缺 ' + need + '）' : ''),
       });
     }
   }
-  const incoming = new Map();
-  const addIncoming = (id, num) => incoming.set(id, (incoming.get(id) ?? 0) + num);
-  const projectedStock = id => have(id) + (incoming.get(id) ?? 0) - (borrowedTotals.get(id) ?? 0);
   const replacementJobs = new Map();
-  for (const { factory } of survey.factories) {
-    for (const job of factory.factoryQ ?? []) addIncoming(job.productId, 1);
-    for (const item of factory.finishedProducts ?? []) addIncoming(item.id, Number(item.num));
-  }
   const factoryReasons = new Map();
+  const timing = createProductionTiming({ config, ...survey.productionTiming, serverNow: survey.serverNow ?? now });
+  const dispatch = createFactoryDispatch(survey, timing, canCollect, rowsOf(config, 'FarmlandPlantCfg'));
+  const revisit = settings?.factory.checkEverySeconds ?? 30;
+  const nextWaits = new Map();
+  // Each source tier allocates shared inputs across all factories.
+  const priorities = demandPriority.map((_, i) => i).filter(i => demandPriority[i] === 'factory' ? i === stockRank && stockTarget > 0
+    : [...detailedNeeds.values()].some(need => (need.productionBySource[demandPriority[i]] ?? 0) > 0));
+  const fullForInsertion = id => survey.stockCap > 0 && survey.stockKnown !== false
+    && warehouseCount(id) + (incoming.get(id) ?? 0) >= survey.stockCap;
+  const facilities = survey.factories.filter(b => {
+    if (!(b.level > 0) || blockedFactory(b)) return false;
+    const entry = survey.factoryInsertions?.[b.buildingId];
+    if (!entry) return true;
+    const time = survey.serverNow ?? now;
+    const canMake = id => insertionRecipeReady(produceRows.find(row => row.itemId === id), b.level, survey.festivals, time, free);
+    return !isNative(b) && insertionYieldsToProduction(entry, time, fullForInsertion, canMake);
+  });
+  const usableRows = new Set(facilities.flatMap(b => produceRows.filter(r => r.buildType === b.type && r.unlockLevel <= b.level)));
+  const downstream = new Map();
+  for (const row of usableRows) {
+    if (!orderNeedsProduction(row.itemId)) continue;
+    for (const [item] of row.costItem ?? []) {
+      if (!downstream.has(item)) downstream.set(item, []);
+      downstream.get(item).push(row);
+    }
+  }
+  const tailTime = new Map();
+  function remainingPath(row, seen = new Set()) {
+    if (tailTime.has(row)) return tailTime.get(row);
+    if (seen.has(row)) return 0;
+    const costs = (downstream.get(row.itemId) ?? []).filter(next => recipeRank(next) === recipeRank(row)).map(next => {
+      const times = facilities.filter(b => b.type === next.buildType && b.level >= next.unlockLevel).map(b => dispatch.seconds(b, next));
+      return Math.min(...times) + remainingPath(next, new Set([...seen, row]));
+    });
+    const tail = Math.max(0, ...costs);
+    tailTime.set(row, tail);
+    return tail;
+  }
+  for (const row of usableRows) remainingPath(row);
+  // When many ordinary factories are simultaneously waiting on unknown inputs,
+  // let the lower-ranked lines with the shortest runnable fillers resume first.
+  const earlyFallback = new Set();
+  if (smart && priorities.length) {
+    const ordinary = facilities.filter(b => !isNative(b) && produceRows.some(r => r.buildType === b.type && r.unlockLevel <= b.level));
+    const blocked = [];
+    for (const b of ordinary) {
+      if (dispatch.queues.get(b).count) continue;
+      const local = [...usableRows].filter(r => r.buildType === b.type && r.unlockLevel <= b.level);
+      const rank = Math.min(...local.map(recipeRank));
+      if (!Number.isFinite(rank) || !local.filter(r => recipeRank(r) === rank).every(r => !Number.isFinite(dispatch.readyAt(r, recipeFree)))) continue;
+      const backups = local.filter(r => recipeRank(r) > rank && occupiedStock(r.itemId) < survey.stockCap
+        && (orderNeedsProduction(r.itemId) || projectedStock(r.itemId) < stockTarget)
+        && (r.costItem ?? []).every(([id,n]) => recipeFree(r,id) >= n));
+      if (backups.length) blocked.push({ b, rank, seconds: Math.min(...backups.map(r => dispatch.seconds(b,r))) });
+    }
+    if (blocked.length >= 2 && blocked.length * 2 >= ordinary.length) {
+      blocked.sort((a,b) => b.rank - a.rank || a.seconds - b.seconds || a.b.buildingId.localeCompare(b.b.buildingId));
+      const working = ordinary.filter(b => dispatch.queues.get(b).count > 0).length;
+      const release = Math.min(Math.ceil(blocked.length / 2), Math.max(0, Math.ceil(ordinary.length / 2) - working));
+      for (const row of blocked.slice(0, release)) earlyFallback.add(row.b);
+    }
+  }
+  // A verified one-to-one feeder batch can be compared across two stages.
+  // For joins, missing co-inputs or ambiguous machines retain the normal order.
+  function batchHandoffs(b, jobs, tier) {
+    if (!smart || !settings.factory.gain || !canCollect(b) || !Number.isFinite(tier) || jobs.length < 2 || jobs.length > 6
+      || dispatch.queues.get(b).lanes.count !== 1) return;
+    const handoffs = new Map(), counts = new Map(), materials = new Map();
+    for (const { recipe } of jobs) {
+      const children = (downstream.get(recipe.itemId) ?? []).filter(row => recipeRank(row) === tier);
+      if (children.length !== 1) return;
+      const child = children[0];
+      const targets = facilities.filter(f => f.type === child.buildType && f.level >= child.unlockLevel);
+      if (targets.length !== 1 || targets[0] === b || isNative(targets[0])) return;
+      const target = targets[0], queue = dispatch.queues.get(target);
+      if (queue.lanes.count !== 1 || queue.missing.length || recipeFree(child, recipe.itemId) > 0
+        || incoming.get(recipe.itemId) > jobs.filter(job => job.recipe === recipe).length) return;
+      const count = (counts.get(child) ?? 0) + 1;
+      if (count > (detailedNeeds.get(child.itemId)?.productionBySource[demandPriority[tier]] ?? 0)) return;
+      counts.set(child, count);
+      for (const [id, amount] of child.costItem) {
+        if (id === recipe.itemId) { if (amount !== 1) return; continue; }
+        const required = (materials.get(id) ?? 0) + amount;
+        if (recipeFree(child, id) < required) return;
+        materials.set(id, required);
+      }
+      handoffs.set(recipe, { building: target, ready: queue.finishes[0], seconds: dispatch.seconds(target, child) });
+    }
+    return handoffs.size > 1 ? handoffs : undefined;
+  }
   const constructionGap = id => buildMaterials.has(id)
     ? Math.max(0, buildMaterials.get(id).num - free(id) - (incoming.get(id) ?? 0)) : 0;
-  for (const b of survey.factories) {
-    if (!enabled('startProduce')) break;
-    if (blockedFactory(b)) { factoryReasons.set(b.buildingId, '已在设置中禁用此工厂'); continue; }
-    if (b.factory.autoProductId && (survey.autoProduceForever || survey.autoProduceEndTime > (survey.serverNow ?? now))) {
-      const desired = settings?.factory.cooperateNative && settings.factory.demandFirst ? produceRows.filter(row =>
-        row.buildType === b.type && row.unlockLevel <= b.level && (detailedNeeds.get(row.itemId)?.num ?? 0) > 0 && projectedStock(row.itemId) < survey.stockCap) : [];
-      const choices = desired.filter(row => (row.costItem ?? []).every(([id,n]) => free(id) >= n));
-      const shortages=desired.filter(row=>!choices.includes(row)).map(row=>name(row.itemId)+'：'+(row.costItem??[]).filter(([id,n])=>free(id)<n).map(([id,n])=>name(id)+'需'+n+'，可用'+free(id)+'，缺'+(n-free(id))).join('；'));
+  function planFactory(b, tier, stockouts, shortFeed = false) {
+    if (isNative(b)) {
+      const desired = !simulateNative && settings?.factory.cooperateNative ? produceRows.filter(row =>
+        row.buildType === b.type && row.unlockLevel <= b.level && (productionNeeded(row.itemId) || Number.isFinite(recipeRank(row)))
+        && projectedStock(row.itemId) < (orderNeedsProduction(row.itemId) ? survey.stockCap : stockTarget)) : [];
+      const choices = desired.filter(row => (row.costItem ?? []).every(([id,n]) => recipeFree(row, id) >= n));
+      const shortages=desired.filter(row=>!choices.includes(row)).map(row=>name(row.itemId)+'：'+(row.costItem??[]).filter(([id,n])=>recipeFree(row,id)<n).map(([id,n])=>name(id)+'需'+n+'，可用'+recipeFree(row,id)+'，缺'+(n-recipeFree(row,id))).join('；'));
       if(shortages.length)notes.push(buildingName(b)+'原生协同等待原料：'+shortages.join('；'));
       const bFactoryTarget = b.factory.autoProductId;
-      choices.sort((a,b) => detailedNeeds.get(a.itemId).priority - detailedNeeds.get(b.itemId).priority ||
-        Number(b.itemId === bFactoryTarget) - Number(a.itemId === bFactoryTarget) || detailedNeeds.get(b.itemId).num - detailedNeeds.get(a.itemId).num);
+      choices.sort((a,b) => recipeRank(a) - recipeRank(b) ||
+        Number(b.itemId === bFactoryTarget) - Number(a.itemId === bFactoryTarget) || (detailedNeeds.get(b.itemId)?.num ?? 0) - (detailedNeeds.get(a.itemId)?.num ?? 0));
       const best = choices[0];
+      // The native target may stay unchanged until the game starts its next batch.
+      if (best) for (const [id, n] of best.costItem ?? []) {
+        const inputs = assignedInputs(best);
+        if (inputs?.has(id)) inputs.set(id, Math.max(0, inputs.get(id) - n));
+      }
       if (best && best.itemId !== b.factory.autoProductId) {
         actions.push({kind:'startProduce',request:'SetFactoryAutoProduceRequest',response:null,
           body:{buildingId:b.buildingId,productId:best.itemId},previousProduct:b.factory.autoProductId,eligibilityKey:factoryRecipeAvailability(best,survey.festivals,survey.serverNow??now).signature+':'+b.level,
+          demandSources:recipeRank(best) === stockIndex ? ['factory'] : detailedNeeds.get(best.itemId).sources,
           label:buildingName(b)+'：原生自动目标改为'+name(best.itemId)+'，保留当前生产队列',costs:[]});
         factoryReasons.set(b.buildingId,'按需求调整原生自动目标，当前队列继续完成');
-      } else factoryReasons.set(b.buildingId, '游戏自动生产 '+name(b.factory.autoProductId)+(settings?.factory.cooperateNative?(shortages.length?'；等待所需原料':'；当前目标无需调整或需求已在产'):'；需求协同未开启'));
-      continue;
+      } else factoryReasons.set(b.buildingId, '游戏自动生产 '+name(b.factory.autoProductId)+(!simulateNative && settings?.factory.cooperateNative?(shortages.length?'；等待所需原料':'；当前目标无需调整或需求已在产'):'；需求协同未开启'));
+      return;
     }
-    if (settings && !settings.factory.produce) {factoryReasons.set(b.buildingId,'普通排产关闭；原生协同只调整已开启的自动目标');continue;}
-    const queue = b.factory.factoryQ ?? [];
-    if (queue.length >= survey.factorySlots) continue;
-    for (let slot = queue.length; slot < survey.factorySlots; slot++) {
+    if (settings && !settings.factory.produce) {factoryReasons.set(b.buildingId,'普通排产关闭；原生协同只调整已开启的自动目标');return;}
+    const state = dispatch.queues.get(b);
+    const slotLimit = survey.factoryInsertions?.[b.buildingId]
+      ? Math.min(survey.factorySlots, b.factory.factoryQ.length + 1) : survey.factorySlots;
+    if (state.count >= slotLimit) return;
+    const initialFinishes = [...state.finishes];
+    const localRows = produceRows.filter(row => row.buildType === b.type && row.unlockLevel <= b.level);
+    if (!localRows.length) {
+      factoryReasons.set(b.buildingId, unavailableRecipes.get(b.type) || '当前等级没有已解锁的生产配方');
+      return;
+    }
+    const inTier = row => recipeRank(row) === tier && (!stockouts || stockouts.get(row.itemId) > 0);
+    if (!localRows.some(inTier)) return;
+    const higher = [...usableRows].filter(row => recipeRank(row) < tier);
+    const protectedInputs = new Map();
+    for (const row of higher) {
+      // Reserve one runnable batch for a blocked higher-priority recipe.
+      if (stockouts && !roomForRecipe(row)) continue;
+      for (const [item, n] of row.costItem ?? []) protectedInputs.set(item, (protectedInputs.get(item) ?? 0) + n);
+    }
+    // The source's share is already excluded from the lower tier's free stock.
+    for (const [source, inputs] of factoryInputs) {
+      if (orderRank(source) >= tier) continue;
+      for (const [id, held] of inputs) {
+        if (protectedInputs.has(id)) protectedInputs.set(id, Math.max(0, protectedInputs.get(id) - held));
+      }
+    }
+    const jobs = [];
+    for (let slot = state.count; slot < slotLimit; slot++) {
+      const waiting = higher.filter(row => row.buildType === b.type && row.unlockLevel <= b.level)
+        .flatMap(row => {
+          // A full output cannot start until someone spends it. Ingredients
+          // being on hand do not establish a release time for that job.
+          const room = stockouts ? roomForRecipe(row) : Infinity;
+          const at = room ? dispatch.readyAt(row, recipeFree) : Infinity;
+          const rank = recipeRank(row);
+          const wanted = rank === stockRank && Number.isFinite(rank) ? Math.max(0, stockTarget - projectedStock(row.itemId))
+            : detailedNeeds.get(row.itemId)?.productionBySource[demandPriority[rank]] ?? 0;
+          const quantity = Math.min(wanted, room || 1);
+          let waited = 0;
+          if (!Number.isFinite(at)) {
+            const time = survey.serverNow ?? now;
+            const missing = room ? row.costItem.filter(([id, n]) => recipeFree(row, id) < n).map(([id]) => id) : 'capacity';
+            const key = JSON.stringify([b.buildingId, row.itemId, missing]);
+            const since = Math.min(time, factoryWaitHistory?.get(key) ?? time);
+            nextWaits.set(key, since);
+            waited = time - since;
+          }
+          const wave = { row, at, quantity, waited, earlyFallback: earlyFallback.has(b) };
+          if (Number.isFinite(at) && state.lanes.count > 1 && quantity > 1) {
+            const secondAt = dispatch.readyAt(row, recipeFree, 2);
+            return Number.isFinite(secondAt) ? [{ ...wave, quantity: 1 }, { row, at: secondAt, quantity: 1 }]
+              : [{ ...wave, quantity: 1 }];
+          }
+          return [wave];
+        }).sort((a, other) => (Number.isFinite(a.at) ? a.at : (survey.serverNow ?? now) + revisit)
+          - (Number.isFinite(other.at) ? other.at : (survey.serverNow ?? now) + revisit) || recipeRank(a.row) - recipeRank(other.row));
       const reasons = [];
-      const cand = produceRows.filter(row => {
-        if (row.buildType !== b.type || row.unlockLevel > b.level) return false;
+      const cand = localRows.filter(row => {
+        if (!inTier(row)) return false;
         const id = row.itemId;
         let reason;
-        if (projectedStock(id) >= survey.stockCap)
+        if (occupiedStock(id) >= survey.stockCap)
           reason = '库存、待收和在产合计已达 ' + survey.stockCap;
-        else if (settings && projectedStock(id) >= settings.factory.keepStock && !(settings.factory.demandFirst && (detailedNeeds.get(id)?.num ?? 0) > 0))
-          reason = '已达到设置的备货水位 ' + settings.factory.keepStock;
+        else if (settings && projectedStock(id) >= stockTarget && !orderNeedsProduction(id))
+          reason = '已达到有效备货水位 ' + stockTarget;
+        else if (!shortFeed && smart && (waiting.length || tier === Infinity) && !dispatch.fits(b, row, waiting, revisit))
+          reason = '为下一次需求派单保留生产时间';
+        else if ((row.costItem ?? []).some(([item,n]) => protectedInputs.has(item) && recipeFree(row,item) - n < protectedInputs.get(item)))
+          reason = '共享原料已为更高优先级的生产预留';
         else {
-          const missing = (row.costItem ?? []).filter(([item, n]) => free(item) < n);
-          if (missing.length) reason = missing.map(([item, n]) => name(item) + '需要 ' + n + '，可用 ' + free(item)).join('；');
+          const missing = (row.costItem ?? []).filter(([item, n]) => recipeFree(row, item) < n);
+          if (missing.length) reason = missing.map(([item, n]) => name(item) + '需要 ' + n + '，可用 ' + recipeFree(row, item)).join('；');
         }
         if (reason) reasons.push(name(id) + '：' + reason);
         return !reason;
@@ -820,21 +1403,47 @@ export function planWorld(survey, {
         factoryReasons.set(b.buildingId, reasons.join('；') || unavailableRecipes.get(b.type) || '当前等级没有已解锁的生产配方');
         break;
       }
-      const customRank = row => settings?.factory.demandFirst && (detailedNeeds.get(row.itemId)?.num ?? 0) > 0 ? detailedNeeds.get(row.itemId).priority : Infinity;
-      const compareCustom = (a, b) => customRank(a) - customRank(b)
-        || (settings.factory.demandFirst ? (detailedNeeds.get(b.itemId)?.num ?? 0) - (detailedNeeds.get(a.itemId)?.num ?? 0) : 0)
-        || projectedStock(a.itemId) - projectedStock(b.itemId) || a.produceTime - b.produceTime;
+      // At the same demand tier, give a waiting downstream line its first
+      // usable batch before filling all six slots for an already supplied line.
+      const feedsIdle = new Set();
+      if (smart && settings.factory.gain && canCollect(b) && Number.isFinite(tier) && cand.length > 1) for (const row of cand) {
+        for (const child of downstream.get(row.itemId) ?? []) {
+          if (recipeRank(child) !== tier) continue;
+          const missing = child.costItem.filter(([id, n]) => recipeFree(child, id) + (incoming.get(id) ?? 0) < n);
+          if (missing.length !== 1 || missing[0][0] !== row.itemId) continue;
+          if (facilities.some(f => f.type === child.buildType && f !== b && !isNative(f) && f.level >= child.unlockLevel
+            && dispatch.queues.get(f).count < dispatch.queues.get(f).lanes.count)) {
+            feedsIdle.add(row);
+            break;
+          }
+        }
+      }
+      const compareCustom = (a, other) => Number(feedsIdle.has(other)) - Number(feedsIdle.has(a))
+        || (tailTime.get(other) ?? 0) - (tailTime.get(a) ?? 0)
+        || dispatch.seconds(b, a) - dispatch.seconds(b, other)
+        || (settings.factory.demandFirst ? (detailedNeeds.get(other.itemId)?.num ?? 0) - (detailedNeeds.get(a.itemId)?.num ?? 0) : 0)
+        || projectedStock(a.itemId) - projectedStock(other.itemId);
       const best = cand.sort(settings ? compareCustom : (a, b2) => (weeklyGap.get(b2.itemId) ?? 0) - (weeklyGap.get(a.itemId) ?? 0)
         || (cargoGap.get(b2.itemId) ?? 0) - (cargoGap.get(a.itemId) ?? 0)
         || (demand.get(b2.itemId) ?? 0) - (demand.get(a.itemId) ?? 0)
         || constructionGap(b2.itemId) - constructionGap(a.itemId)
-        || projectedStock(a.itemId) - projectedStock(b2.itemId)
-        || a.produceTime - b2.produceTime)[0];
-      for (const [id, n] of best.costItem ?? []) reserve(id, n);
+        || a.produceTime - b2.produceTime
+        || projectedStock(a.itemId) - projectedStock(b2.itemId))[0];
+      for (const [id, n] of best.costItem ?? []) {
+        const inputs = assignedInputs(best);
+        const assigned = Math.min(inputs?.get(id) ?? 0, n);
+        if (assigned) inputs.set(id, inputs.get(id) - assigned);
+        reserve(id, n - assigned);
+        committedInputs.set(id, (committedInputs.get(id) ?? 0) + n);
+      }
       const need = demand.get(best.itemId) ?? 0;
       const weeklyNeed = weeklyGap.get(best.itemId) ?? 0;
       const cargoNeed = cargoGap.get(best.itemId) ?? 0;
       const buildNeed = constructionGap(best.itemId);
+      const forDemand = !settings || orderNeedsProduction(best.itemId) && tier !== stockIndex;
+      const priority = settings ? recipeRank(best) : [weeklyNeed, cargoNeed, need, buildNeed].findIndex(gap => gap > 0);
+      const demandSources = forDemand ? Object.entries(detailedNeeds?.get(best.itemId)?.productionBySource ?? {})
+        .filter(([source, quantity]) => source !== 'factory' && quantity > 0).map(([source]) => source) : [];
       const projected = projectedStock(best.itemId);
       // The account may already be at its storage limit. Only run a dependent
       // job after enough resident deliveries have actually freed that stock.
@@ -846,22 +1455,23 @@ export function planWorld(survey, {
         replacementJobs.set(best.itemId, replacement);
         needsConfirmedBorrow = Math.max(needsConfirmedBorrow, replacement);
       }
-      addIncoming(best.itemId, 1);
+      incoming.set(best.itemId, (incoming.get(best.itemId) ?? 0) + 1);
       if (detailedNeeds?.has(best.itemId)) {
         const need = detailedNeeds.get(best.itemId);
+        // A unit made for the waterline can also fill an outstanding order.
+        const source = demandPriority[itemOrderRank(best.itemId)] ?? demandPriority.find(source => (need.productionBySource[source] ?? 0) > 0);
         need.num = Math.max(0, need.num - 1);
-        const source = settings.factory.demandPriority.find(source => (need.productionBySource[source] ?? 0) > 0);
         if (source) need.productionBySource[source]--;
-        need.priority = settings.factory.demandPriority.findIndex(source => (need.productionBySource[source] ?? 0) > 0);
+        need.priority = demandPriority.findIndex(source => (need.productionBySource[source] ?? 0) > 0);
         if (need.priority < 0) need.priority = Infinity;
       }
       if (need > 0 && !weeklyNeed && !cargoNeed) demand.set(best.itemId, need - 1);
       credit(best.itemId, 1);
       const displayFactory = buildingName(b);
       const displayProduct = name(best.itemId);
-      const reason = weeklyNeed ? `周订单缺 ${weeklyNeed} 件` + (needsConfirmedBorrow ? '，居民交单后补回' : '') : cargoNeed ? `贸易港缺 ${cargoNeed} 件`
-        : need ? `居民订单缺 ${need} 件` : buildNeed ? `${buildMaterials.get(best.itemId).name}建造缺 ${buildNeed} 件` : `补库存，排入后预计共 ${projected + 1} 件（含待收和在产）`;
-      actions.push({
+      const reason = forDemand && weeklyNeed ? `商人订单缺 ${weeklyNeed} 件` + (needsConfirmedBorrow ? '，居民交单后补回' : '') : forDemand && cargoNeed ? `贸易港缺 ${cargoNeed} 件`
+        : forDemand && need ? `居民订单缺 ${need} 件` : forDemand && buildNeed ? `${buildMaterials.get(best.itemId).name}建造缺 ${buildNeed} 件` : `补库存，排入后预计共 ${projected + 1} 件（含待收和在产）`;
+      const step = {
         kind: 'startProduce',
         request: 'StartFactoryProduceRequest',
         response: null,
@@ -869,9 +1479,138 @@ export function planWorld(survey, {
         eligibilityKey:factoryRecipeAvailability(best,survey.festivals,survey.serverNow??now).signature+':'+b.level,
         costs: (best.costItem ?? []).map(([id, num]) => ({ id, num: Number(num) })),
         ...(needsConfirmedBorrow ? { needsConfirmedBorrow } : {}),
+        factoryStrategy: 'smart',
+        demandDriven: settings ? forDemand : !!(need || weeklyNeed || cargoNeed || buildNeed),
+        ...(demandSources.length ? { demandSources } : {}),
         displayFactory, displayProduct,
-        label: `${displayFactory}安排生产${displayProduct} 1 件，耗时 ${durationText(best.produceTime)}。${reason}`,
+        label: `${displayFactory}安排生产${displayProduct} 1 件，预计耗时 ${durationText(dispatch.seconds(b, best))}。${reason}`,
+      };
+      jobs.push({ step, recipe: best, priority, arrival: dispatch.commit(b, best) });
+      if (stockouts) {
+        stockouts.set(best.itemId, stockouts.get(best.itemId) - 1);
+        factoryReasons.delete(b.buildingId);
+        break;
+      }
+    }
+    const ordered = higher.some(row => row.buildType === b.type) ? jobs.map(job => job.step)
+      : orderFactoryJobs(jobs, b, timing, { ...state, finishes: initialFinishes }, batchHandoffs(b, jobs, tier));
+    if (ordered.some((step, index) => step !== jobs[index].step)) {
+      state.finishes = initialFinishes;
+      for (const step of ordered) {
+        const job = jobs.find(entry => entry.step === step);
+        const lane = nextFactoryLane(state.finishes, state.lanes.expiresAt, dispatch.seconds(b, job.recipe));
+        commitFactoryLane(state.finishes, lane);
+        if (job.arrival) job.arrival.at = lane.finish;
+      }
+    }
+    actions.push(...ordered);
+  }
+  if (enabled('startProduce')) {
+    for (const b of survey.factories.filter(blockedFactory)) factoryReasons.set(b.buildingId, '已在设置中禁用此工厂');
+    for (const b of facilities.filter(isNative)) planFactory(b);
+    const ordinary = facilities.filter(b => !isNative(b));
+    if (simulateNative) {
+      const collecting = new Set(actions.filter(step => step.kind === 'gainFactory').map(step => step.body.buildingId));
+      const receipts = nativeMaterialReceipts(survey.factories, b => collecting.has(b.buildingId));
+      // Earlier actions will spend these units before the factories start. An
+      // unsubmitted order has no such cost and cannot hold a factory's inputs.
+      const spending = new Map();
+      for (const step of actions) for (const { id, num } of step.costs ?? []) {
+        spending.set(id, (spending.get(id) ?? 0) + num);
+      }
+      const confirmedStock = survey.nativeFactoryStock ?? have;
+      const picks = settings.factory.produce && survey.stockKnown !== false ? simulateNativeFactoryStarts({
+        buildings: ordinary, recipes: rowsOf(config, 'BuildingProduceCfg'), availableProducts: craftable,
+        targets: settings.factory.simulatedTargets, timing,
+        now: survey.serverNow ?? now, cap: survey.stockCap, slots: survey.factorySlots, insertions:survey.factoryInsertions,
+        available: id => confirmedStock(id) + (receipts.get(id) ?? 0) - (spending.get(id) ?? 0) - resourceReserve(settings, id),
+        owned: id => warehouseCount(id) + (incoming.get(id) ?? 0) - (spending.get(id) ?? 0),
+      }) : [];
+      for (const { building, row, seconds, primary, laneUntil } of picks) {
+        for (const [id, n] of row.costItem) reserve(id, n);
+        incoming.set(row.itemId, (incoming.get(row.itemId) ?? 0) + 1);
+        credit(row.itemId, 1);
+        const displayFactory = buildingName(building), displayProduct = name(row.itemId);
+        actions.push({ kind: 'startProduce', request: 'StartFactoryProduceRequest', response: null,
+          body: { buildingId: building.buildingId, productId: row.itemId }, factoryStrategy: 'nativeSimulation',
+          simulatedTargetsKey: JSON.stringify(settings.factory.simulatedTargets ?? []), demandDriven: false,
+          simulatedQueueKey: simulatedFactoryQueueKey(building.factory),
+          ...(laneUntil != null ? { latestStart:laneUntil-seconds } : {}),
+          eligibilityKey: factoryRecipeAvailability(row,survey.festivals,survey.serverNow??now).signature+':'+building.level,
+          costs: row.costItem.map(([id,num]) => ({id,num})), displayFactory, displayProduct,
+          label: displayFactory + '模拟原生生产' + displayProduct + '（' + (primary ? '主产物' : '候补') + '），预计耗时 ' + durationText(seconds) });
+      }
+    } else {
+      planSmartFactories(ordinary);
+    }
+    if (factoryWaitHistory) {
+      factoryWaitHistory.clear();
+      for (const [key, since] of nextWaits) factoryWaitHistory.set(key, since);
+    }
+  }
+
+  function planSmartFactories(ordinary) {
+    if (checkShortFeeds && smart && settings.factory.produce && enabled('gainFactory')) {
+      const feed = shortFactoryFeed({
+        idle: ordinary.filter(b => dispatch.queues.get(b).count === 0 && canCollect(b)),
+        recipes: [...usableRows], rank: recipeRank, incoming, free: recipeFree, seconds: dispatch.seconds, revisit, slots: survey.factorySlots,
+        room: row => Math.min(roomForRecipe(row), orderNeedsProduction(row.itemId) ? Infinity : Math.max(0,stockTarget-projectedStock(row.itemId))),
+        defaultHeads() {
+          const baseline = planWorld(survey, { config, allowSpeedUp, allowReroll, minOrderExp, maxUpgrades,
+            enabled, settings, blockedCollectionTypes, usage, extraDemand, factoryWaitHistory:new Map(factoryWaitHistory), checkShortFeeds:false });
+          const heads = new Map();
+          for (const step of baseline.actions) if (step.request === 'StartFactoryProduceRequest' && !heads.has(step.body.buildingId))
+            heads.set(step.body.buildingId,step.body.productId);
+          return heads;
+        },
       });
+      if (feed) {
+        const shortage = new Map([[feed.row.itemId,feed.units]]);
+        for (let i=0; i<feed.units; i++) {
+          const before = actions.length;
+          planFactory(feed.building,recipeRank(feed.row),shortage,true);
+          if (actions.length === before) break;
+        }
+      }
+    }
+    for (const tier of priorities) {
+      const pathByFactory = new Map(ordinary.map(b => [b, Math.max(-1, ...produceRows.filter(row =>
+        row.buildType === b.type && row.unlockLevel <= b.level && recipeRank(row) === tier).map(row => tailTime.get(row) ?? 0))]));
+      for (const b of [...ordinary].sort((a,b) => pathByFactory.get(b) - pathByFactory.get(a))) planFactory(b, tier);
+    }
+    // A downstream booking can expose a replenishment gap at a factory we
+    // already visited. Each successful pass consumes at least one free slot.
+    let before;
+    do {
+      before = actions.length;
+      for (const b of ordinary) planFactory(b, Infinity);
+    } while (smart && actions.length > before);
+    // Recheck genuinely idle machines after the main allocations. Include
+    // the missing ingredients of one batch, even when their stock is nonzero.
+    if (smart && settings.factory.produce && (stockTarget > 0 || priorities.length)) {
+      const idle = ordinary.filter(b => dispatch.queues.get(b).count === 0);
+      const ordinaryRecipes = new Map([...usableRows].filter(row =>
+        ordinary.some(b => b.type === row.buildType && b.level >= row.unlockLevel)).map(row => [row.itemId, row]));
+      const stockouts = new Map();
+      function traceShortage(row, quantity) {
+        const previous = stockouts.get(row.itemId) ?? 0;
+        stockouts.set(row.itemId, Math.max(previous, quantity));
+        if (previous) return;
+        for (const [id, n] of row.costItem ?? []) {
+          const supplier = ordinaryRecipes.get(id);
+          const shortage = n - recipeFree(row, id) - (incoming.get(id) ?? 0);
+          if (supplier && shortage > 0) traceShortage(supplier, shortage);
+        }
+      }
+      for (const row of ordinaryRecipes.values()) {
+        if ((stockTarget > 0 || orderNeedsProduction(row.itemId)) && projectedStock(row.itemId) <= 0
+          && idle.some(b => b.type === row.buildType && b.level >= row.unlockLevel)) {
+          traceShortage(row, 1);
+        }
+      }
+      if (stockouts.size) for (const tier of [...priorities, Infinity]) {
+        for (const b of idle) if (!dispatch.queues.get(b).count) planFactory(b, tier, stockouts);
+      }
     }
   }
 
@@ -879,32 +1618,34 @@ export function planWorld(survey, {
   planUpgrades(false);
 
   function planUpgrades(priority) {
+    if (!enabled('upgrade')) return;
     const upgrades = [];
     for (const b of survey.buildings) {
       if (blockedBuilding(b)) continue;
       const target = factoryTargets.get(b.type);
       const forOrder = target?.buildingId === b.buildingId && b.level < target.required;
-      if (forOrder !== priority || (!priority && !enabled('upgrade'))) continue;
+      if (forOrder !== priority) continue;
       if (b.level <= 0) continue;
-      if (!b.type) { upgradeReasons.push(buildingName(b) + '未找到建筑类型'); continue; }
+      if (!b.type) { upgradeBlocked(b, 'config', { reason: '未找到建筑类型' }); continue; }
       if (b.buildStartTime > 0 || b.buildFinishTime > 0) {
-        upgradeReasons.push(buildingName(b) + '已有施工任务，本轮先检查竣工'); continue;
+        upgradeBlocked(b, 'construction'); continue;
       }
       const next = b.level + 1;
       const row = upgradeRow(config, b.type, next);
       if (!row) {
         const max = topLevel(config, b.type);
-        upgradeReasons.push(buildingName(b) + (max && b.level >= max ? '已达最高 ' + max + ' 级' : '缺少下一级配置'));
+        if (max && b.level >= max) upgradeBlocked(b, 'maximum', { required: max });
+        else upgradeBlocked(b, 'config', { reason: '缺少下一级配置' });
         continue;
       }
       const unmet = (row.condition ?? []).find(([type, lv]) => (typeLevels.get(type) ?? 0) < lv);
       if (unmet) {
         const prerequisite = rowsOf(config, 'BuildingCfg').find(cfg => cfg.buildingType === unmet[0])?.name || unmet[0];
-        upgradeReasons.push(`${buildingName(b)}需要${prerequisite}达到 ${unmet[1]} 级`);
+        upgradeBlocked(b, 'prerequisite', { prerequisite, required: unmet[1] });
         continue;
       }
-      if (row.playerLevel > (survey.player?.level ?? 1)) { upgradeReasons.push(buildingName(b) + '需要角色 ' + row.playerLevel + ' 级'); continue; }
-      if (row.curPeople > survey.population) { upgradeReasons.push(buildingName(b) + '需要人口 ' + row.curPeople + '，当前 ' + survey.population); continue; }
+      if (row.playerLevel > (survey.player?.level ?? 1)) { upgradeBlocked(b, 'level', { required: row.playerLevel }); continue; }
+      if (row.curPeople > survey.population) { upgradeBlocked(b, 'population', { required: row.curPeople, current: survey.population }); continue; }
       const consume = (row.consume ?? []).map(([id, num]) => ({ id, num: Number(num) }));
       const gain = Math.max(0, sumEffect(row.effect, '人口增加') - (b.population ?? 0));
       upgrades.push({ building: b, row, consume, gain, costTime: row.costTime ?? 0 });
@@ -916,37 +1657,39 @@ export function planWorld(survey, {
         continue;
       }
       if (u.gain && plannedPopulation + u.gain > survey.maxPopulation) {
-        upgradeReasons.push(buildingName(u.building) + '升级后人口超过上限 ' + survey.maxPopulation);
+        upgradeBlocked(u.building, 'capacity', { required: survey.maxPopulation });
         continue;
       }
       const short = u.consume.filter(c => free(c.id) < c.num);
       if (short.length) {
-        upgradeReasons.push(buildingName(u.building) + '缺' + short.map(c => name(c.id) + ' ×' + (c.num - free(c.id))).join('、'));
+        upgradeBlocked(u.building, 'materials', { items: short.map(c => ({ id: c.id, name: name(c.id), missing: c.num - free(c.id) }))
+          .sort((a,b) => a.id.localeCompare(b.id)) });
         continue;
       }
       upgradeCount++;
       plannedPopulation += u.gain;
       for (const c of u.consume) reserve(c.id, c.num);
       actions.push({
-        kind: priority ? 'weekFactory' : 'upgrade',
+        kind: 'upgrade',
         request: 'UpgradeBuildingRequest',
         response: null,
         body: { buildingId: u.building.buildingId },
         costs: u.consume,
         label: `${buildingName(u.building)}从 ${u.building.level} 级升至 ${u.building.level + 1} 级（耗时 ${durationText(u.costTime)}，需要 ${u.row.curPeople} 人）`
-          + (priority ? `，周订单需要 ${factoryTargets.get(u.building.type).required} 级` : ''),
+          + (priority ? `，商人订单需要 ${factoryTargets.get(u.building.type).required} 级` : ''),
       });
     }
   }
 
   // 7. 加速：只花「加速器」，而且只对真的在等的建造/生产用。
   if (allowSpeedUp || (settings?.farm.enabled && settings.farm.speedUp)) {
+    const serverNow = survey.serverNow ?? now;
     const speeders = Number(have(SPEED_UP_ITEM));
-    let left = Math.max(0, speeders - resourceReserve(settings, SPEED_UP_ITEM));
+    let left = Math.max(0, free(SPEED_UP_ITEM));
     for (const b of survey.buildings) {
       if (settings && !enabled('speedUpUpgrade')) continue;
-      if (b.buildFinishTime <= now) continue;
-      const minutes = Math.ceil((b.buildFinishTime - now) / 60);
+      if (!Number.isSafeInteger(b.buildFinishTime) || b.buildFinishTime <= serverNow) continue;
+      const minutes = Math.ceil((b.buildFinishTime - serverNow) / 60);
       if (minutes <= 0 || left <= 0) continue;
       const useNum = Math.max(1, Math.min(minutes, left));
       left -= useNum;
@@ -959,28 +1702,33 @@ export function planWorld(survey, {
         label: `使用 ${useNum} 个${name(SPEED_UP_ITEM)}加速${buildingName(b)}施工`,
       });
     }
+    const speedJobs = [];
     for (const b of survey.factories) {
       if (settings && (!enabled('speedUpProduce') || blockedFactory(b))) continue;
       for (const job of b.factory.factoryQ ?? []) {
-        if (settings) {
-          const specific = settings.factory.speedUp && (!settings.factory.speedUpItems.length || settings.factory.speedUpItems.includes(job.productId));
-          const need = detailedNeeds.get(job.productId);
-          if (!specific && !(need?.unfilled > 0 && need.sources.some(source => settings.factory.speedUpSources.includes(source)))) continue;
-        }
-        if (job.finishTime <= now || left <= 0) continue;
-        const minutes = Math.ceil((job.finishTime - now) / 60);
-        if (minutes <= 0) continue;
-        const useNum = Math.max(1, Math.min(minutes, left));
-        left -= useNum;
-        actions.push({
-          kind: 'speedUpProduce',
-          request: 'SpeedUpFactoryProduceRequest',
-          response: null,
-          body: { buildingId: b.buildingId, index: job.idx, speedUp: { type: SPEED_UP_ITEM_TYPE, useNum } },
-          costs: [{ id: SPEED_UP_ITEM, num: useNum }],
-          label: `使用 ${useNum} 个${name(SPEED_UP_ITEM)}加速${buildingName(b)}生产`,
-        });
+        if (!job.productId || !Number.isSafeInteger(job.idx ?? 0) || (job.idx ?? 0) < 0
+          || !Number.isSafeInteger(job.finishTime) || job.finishTime <= serverNow) continue;
+        const queued = speedQuota.get(job.productId);
+        const source = queued && demandPriority.find(id => queued.get(id) > 0);
+        const specific = !settings || factoryItemSpeedEnabled(settings.factory, job.productId);
+        if (!source && !specific) continue;
+        if (source) queued.set(source, queued.get(source) - 1);
+        speedJobs.push({ b, job, source, priority: source ? demandPriority.indexOf(source) : Infinity });
       }
+    }
+    speedJobs.sort((a, b) => a.priority - b.priority);
+    for (const { b, job, source } of speedJobs) {
+      if (left <= 0) break;
+      const useNum = Math.min(Math.ceil((job.finishTime - serverNow) / 60), left);
+      left -= useNum;
+      actions.push({
+        kind: 'speedUpProduce', request: 'SpeedUpFactoryProduceRequest', response: null,
+        body: { buildingId: b.buildingId, index: job.idx ?? 0, speedUp: { type: SPEED_UP_ITEM_TYPE, useNum } },
+        verify: { productId: job.productId, finishTime: job.finishTime }, displayFactory: buildingName(b),
+        costs: [{ id: SPEED_UP_ITEM, num: useNum }],
+        ...(source ? { demandSources: [source] } : {}),
+        label: `使用 ${useNum} 个${name(SPEED_UP_ITEM)}加速${buildingName(b)}生产`,
+      });
     }
     if (settings?.farm.enabled && settings.farm.speedUp && enabled('farm')) {
       for (const b of survey.buildings) {
@@ -990,29 +1738,53 @@ export function planWorld(survey, {
         const useNum = Math.min(left, Math.ceil((b.farm.ripeTime - (survey.serverNow ?? now)) / 60));
         left -= useNum;
         actions.push({ kind: 'farm', request: 'FarmSpeedUpRequest', response: null, body: { buildingId: b.buildingId, param: { type: SPEED_UP_ITEM_TYPE, useNum } },
+          ...(!settings.farm.customPlant ? { demandSources: detailedNeeds.get(b.farm.productId)?.sources ?? [] } : {}),
           costs: [{ id: SPEED_UP_ITEM, num: useNum }], label: `使用 ${useNum} 个加速器催熟${name(b.farm.productId)}` });
       }
     }
     if (left === speeders) notes.push(`${SPEED_UP_ITEM} 有 ${speeders} 个，但没有等待中的建造或生产`);
   }
 
-  return { actions, notes, factoryReasons, upgradeReasons, orderDecisions, demands: detailedNeeds ? [...detailedNeeds].map(([id, need]) => ({ id, ...need })) : [], reserved: [...reserved].filter(([, n]) => n > 0) };
+  return { actions, notes, factoryReasons, cargoLoadLimits, upgradeChecks, upgradeReasons: upgradeChecks.map(upgradeReason), orderDecisions,
+    demands: detailedNeeds ? [...detailedNeeds].map(([id, need]) => ({ id, ...need })) : [], reserved: [...reserved].filter(([, n]) => n > 0) };
 }
 
-export function settingDemands(survey, config, records, priority) {
+function worldProductionEligibility(survey, config, settings) {
+  const recipes = rowsOf(config, 'BuildingProduceCfg');
+  const crops = new Map(rowsOf(config, 'FarmlandPlantCfg').map(row => [row.id, row]));
+  const itemIds = new Set([
+    ...recipes.flatMap(row => [row.itemId, ...(row.costItem ?? []).map(([id]) => id)]),
+    ...[...crops.values()].flatMap(row => [row.id, row.material?.[0]]),
+  ].filter(Boolean));
+  const stock = new Map([...itemIds].map(id => [id, Math.max(0, survey.have(id) - (resourceReserve(settings, id) || 0))]));
+  const incoming = factoryIncomingStock(survey.factories ?? []);
+  for (const building of survey.buildings ?? []) {
+    const crop = crops.get(building.farm?.productId);
+    if (crop) incoming.set(crop.id, (incoming.get(crop.id) ?? 0) + crop.produceNum);
+  }
+  return createProductionEligibility(config, { buildings: survey.buildings, settings, stock, incoming });
+}
+
+export function settingDemands(survey, config, records, priority, {
+  settings = null, eligibility = null, selectedOrders = new Set(), onSkip = () => {}, speedQuota,
+} = {}) {
   const result = new Map();
   const recipes = new Map(rowsOf(config, 'BuildingProduceCfg').map(row => [row.itemId, row]));
   const crops = new Map(rowsOf(config, 'FarmlandPlantCfg').map(row => [row.id, row]));
   const incoming = new Map();
   const finished = new Map();
   for (const b of survey.factories) {
-    for (const job of b.factory.factoryQ ?? []) incoming.set(job.productId, (incoming.get(job.productId) ?? 0) + 1);
+    for (const job of b.factory.factoryQ ?? []) {
+      const balance = job.finishTime > 0 && job.finishTime <= (survey.serverNow ?? survey.now) ? finished : incoming;
+      balance.set(job.productId, (balance.get(job.productId) ?? 0) + 1);
+    }
     for (const item of b.factory.finishedProducts ?? []) finished.set(item.id, (finished.get(item.id) ?? 0) + Number(item.num));
   }
   for (const b of survey.buildings ?? []) {
     const crop = crops.get(b.farm?.productId);
     if (crop) incoming.set(crop.id, (incoming.get(crop.id) ?? 0) + crop.produceNum);
   }
+  const speedDemand = speedQuota && settings?.factory.speedUpSources.length ? new Map() : null;
   const add = (source, id, count, seen = new Set()) => {
     if (!id || !Number.isFinite(count) || count <= 0 || seen.has(id)) return;
     const previous = result.get(id);
@@ -1023,13 +1795,72 @@ export function settingDemands(survey, config, records, priority) {
     const immediate = Math.max(0, unfilled - (previous?.unfilled ?? 0));
     const productionBySource = { ...previous?.productionBySource };
     if (extra > 0) productionBySource[source] = (productionBySource[source] ?? 0) + extra;
+    if (speedDemand && incoming.has(id)) {
+      if (!speedDemand.has(id)) speedDemand.set(id, new Map());
+      const requested = speedDemand.get(id);
+      requested.set(source, (requested.get(source) ?? 0) + count);
+    }
     result.set(id, { required, unfilled, num, priority: Math.min(previous?.priority ?? Infinity, extra > 0 ? priority.indexOf(source) : Infinity),
       sources: [...new Set([...(previous?.sources ?? []), ...(immediate > 0 ? [source] : [])])], productionBySource });
     for (const [material, amount] of recipes.get(id)?.costItem ?? []) add(source, material, extra * Number(amount), new Set([...seen, id]));
     const crop = crops.get(id);
     if (crop?.produceNum > 0 && extra > 0) add(source, crop.material[0], Math.ceil(extra / crop.produceNum) * crop.material[1], new Set([...seen,id]));
   };
-  for (const source of priority) for (const record of records.filter(row => row.source === source)) for (const item of record.requirements ?? []) add(source, item.id, Number(item.num));
+  const checkProduction = eligibility ?? (settings ? worldProductionEligibility(survey, config, settings) : null);
+  // Attribute real shortages first. Stock is a target for the same goods, not
+  // another delivery. The dispatcher applies its configured rank at selection.
+  const stockLast = [...priority.filter(source => source !== 'factory'), ...priority.filter(source => source === 'factory')];
+  const orderedRecords = stockLast.flatMap(source => records.filter(row => row.source === source)).filter(record => {
+    if (selectedOrders.has(record)) return true;
+    const blockers = checkProduction?.(record.requirements ?? [], { reserve: true }) ?? [];
+    if (blockers.length) onSkip(record, blockers);
+    return blockers.length === 0;
+  });
+  const reservationSources = new Set(['merchant', 'cargo', 'resident']);
+  const reservedIds = new Set(orderedRecords.flatMap(record => (record.reserved ?? [])
+    .filter(item => item.id && Number.isFinite(Number(item.num)) && Number(item.num) > 0).map(item => item.id)));
+  const coveredReserve = new Map();
+  // 招募/商船持有的是同一批订单预留，不是额外消费。先计入已选择的订单用量，
+  // 让库存优先抵扣被保护的订单，独立补料仍归属于招募/商船自身。
+  for (const record of orderedRecords) if (reservationSources.has(record.source)) for (const item of record.requirements ?? []) {
+    const count = Number(item.num);
+    if (!reservedIds.has(item.id) || !Number.isFinite(count) || count <= 0) continue;
+    add(record.source, item.id, count);
+    coveredReserve.set(item.id, (coveredReserve.get(item.id) ?? 0) + count);
+  }
+  for (const record of orderedRecords) {
+    const missingReserve = new Map();
+    for (const item of record.reserved ?? []) {
+      const count = Number(item.num), covered = coveredReserve.get(item.id) ?? 0;
+      if (!item.id || !Number.isFinite(count) || count <= covered) continue;
+      // 未选择的订单来源仍保护库存；多个消费者只补齐一次共同预留水位。
+      missingReserve.set(item.id, (missingReserve.get(item.id) ?? 0) + count - covered);
+      coveredReserve.set(item.id, count);
+    }
+    for (const item of record.requirements ?? []) {
+      if (reservationSources.has(record.source) && reservedIds.has(item.id)) continue;
+      const count = Number(item.num);
+      if (!Number.isFinite(count) || count <= 0) continue;
+      // 同一记录合并补齐的水位后再展开配方，避免作物种子分别向上取整。
+      add(record.source, item.id, count + (missingReserve.get(item.id) ?? 0));
+      missingReserve.delete(item.id);
+    }
+    for (const [id, count] of missingReserve) add(record.source, id, count);
+  }
+  // Allocate already queued units once, in the user's order. Stock top-ups
+  // and orders can both request the same item with different speed-up flags.
+  for (const [id, requested] of speedDemand ?? []) {
+    let stock = survey.have(id) + (finished.get(id) ?? 0), queued = incoming.get(id);
+    for (const source of priority) {
+      const count = requested.get(source) ?? 0;
+      const fromStock = Math.min(stock, count), fromQueue = Math.min(queued, count - fromStock);
+      stock -= fromStock; queued -= fromQueue;
+      if (fromQueue > 0 && settings.factory.speedUpSources.includes(source)) {
+        if (!speedQuota.has(id)) speedQuota.set(id, new Map());
+        speedQuota.get(id).set(source, fromQueue);
+      }
+    }
+  }
   return result;
 }
 
@@ -1101,22 +1932,28 @@ export async function runWorldRound(client, protocol, plan, {
 // A harvest earlier in this round can complete the weekly order. Do not spend
 // its stock based solely on a plan that was made before the harvest.
 async function confirmResidentOrder(client, protocol, step, config, player, cargoEnabled, settings, usage) {
-  if (!config || !player) return { reason: '无法复核周订单和贸易港预留' };
-  const includeCargo = cargoEnabled();
-  const survey = await surveyWorld(client, protocol, { config, player, ordersOnly: true, includeCargo });
-  if (survey.orderCheckError) return { reason: survey.orderCheckError };
+  if (!player) return { reason: '无法确认交单账号' };
+  if (!step.manualCheck && !config) return { reason: '无法复核商人订单和贸易港预留' };
+  const includeCargo = !step.manualCheck && cargoEnabled();
+  const survey = await surveyWorld(client, protocol, { config, player, ordersOnly: true, includeWeekOrder: !step.manualCheck, includeCargo });
   const order = survey.orders.find(row => row.index === step.body.index);
   if (!order || (step.orderKey && order.orderKey !== step.orderKey)) return { reason: '这条居民订单已刷新或已处理，请查看当前订单' };
-  if (!step.manualCheck && (order.workerId !== step.workerId || order.textId !== step.textId ||
+  if (step.manualCheck) {
+    const decision = manualResidentOrderDecision(survey, order, config);
+    if (decision.status !== 'ready') return { reason: decision.reason };
+    return { action: { ...residentDeliveryAction(order, survey.orderOfTheDay), manualCheck: true, acceptStockWarning: step.acceptStockWarning } };
+  }
+  if (survey.orderCheckError) return { reason: survey.orderCheckError };
+  if (order.workerId !== step.workerId || order.textId !== step.textId ||
     order.requirements.length !== step.requirements.length ||
-    !order.requirements.every(item => step.requirements.some(old => item.id === old.id && item.num === old.num)))) {
+    !order.requirements.every(item => step.requirements.some(old => item.id === old.id && item.num === old.num))) {
     return { reason: '订单需求已刷新，留待下一轮重新安排' };
   }
-  const fresh = planWorld({ ...survey, orders: [order] }, { config, enabled: kind => kind === 'finishOrder', settings: step.manualCheck ? null : settings, usage });
+  const fresh = planWorld({ ...survey, orders: [order] }, { config, enabled: kind => kind === 'finishOrder', settings, usage });
   const current = fresh.actions.find(action => action.kind === 'finishOrder');
   if (!current) return { reason: fresh.orderDecisions[0].reason };
-  if ((!includeCargo && cargoEnabled()) || (!step.manualCheck && current.weeklyBorrowed.some(item =>
-    item.num > (step.weeklyBorrowed.find(old => old.id === item.id)?.num ?? 0)))) {
+  if ((!includeCargo && cargoEnabled()) || current.weeklyBorrowed.some(item =>
+    item.num > (step.weeklyBorrowed.find(old => old.id === item.id)?.num ?? 0))) {
     return { reason: '订单预留已变化，请重新核对库存' };
   }
   return { action: current };
@@ -1150,22 +1987,121 @@ export async function rerollResidentOrder(client,protocol,{index,orderKey,config
  }catch(error){if(error.prompt&&error.request==='DenyOrderRequest')ledger.cancel(ticket);throw error;}
 }
 
-export async function submitResidentOrder(client, protocol, { index, orderKey, config, player, cargoEnabled = () => false, enabled = () => true }) {
+export async function submitResidentOrder(client, protocol, { index, orderKey, config, player, acceptStockWarning = false, enabled = () => true }) {
   if (!Number.isSafeInteger(index) || index < 0 || index > 2147483647 || typeof orderKey !== 'string' || !orderKey) {
     throw new Error('请从当前居民订单列表中选择要交付的一单');
   }
   if (!enabled()) throw new Error('账号托管状态已变化，已取消手动交单');
   if (trackResidentOrders(client).get(index)?.key !== orderKey) throw new Error('这条居民订单已刷新或已处理，请查看当前订单');
   const step = { kind: 'finishOrder', request: 'FinishWorkerOrderRequest', response: 'FinishWorkerOrderResponse',
-    body: { index }, orderKey, manualCheck: true, label: '交付居民订单 #' + index };
+    body: { index }, orderKey, manualCheck: true, acceptStockWarning, label: '交付居民订单 #' + index };
   const { results } = await runWorld(client, protocol, { actions: [step] }, {
-    config, player, allowMutate: true, cargoEnabled, enabled,
+    config, player, allowMutate: true, enabled,
   });
   const [entry] = results;
+  if (entry?.stockWarning) return { index, stockWarning: entry.stockWarning };
   if (!entry?.ok) throw new Error(entry?.error || '账号托管状态已变化，已取消手动交单');
   const reward = normalize(entry.body.reward);
   const prize = reward.asset.map(item => displayMaterial(config, item.id) + ' ×' + item.num).join('、');
   return { index, label: '已' + entry.step.label + '，获得' + prize, reward };
+}
+
+export async function startManualFactoryProduction(client, protocol, target, { config, player, settings, enabled, beforeInsertSend }) {
+  const { buildingId, productId, productionKey } = target;
+  if (typeof buildingId !== 'string' || !buildingId || typeof productionKey !== 'string' || !/^[0-9a-f]{24}$/.test(productionKey)) {
+    throw new Error('请刷新工厂后选择要生产的物品');
+  }
+  const type = makeTypeResolver(config)(buildingId);
+  const recipe = rowsOf(config, 'BuildingProduceCfg').find(row => row.itemId === productId && row.buildType === type);
+  const costs = factoryRecipeCosts(recipe);
+  if (!costs || !Number.isSafeInteger(recipe.unlockLevel)) throw new Error('这座工厂没有对应的生产配方');
+  const name = displayMaterial(config, productId);
+  const step = { kind: 'startProduce', request: 'StartFactoryProduceRequest', body: { buildingId, productId },
+    costs, beforeInsertSend, displayProduct: name, displayFactory: displayBuilding(config, { buildingId, type }), label: '手动生产' + name + ' ×1' };
+  const { results: [entry] } = await runFactoryProductionBatch(client, protocol, [step], {
+    config, player, enabled,
+    async checkSnapshot(building) {
+      if (factoryProductionKey(player, building, recipe) !== productionKey) throw new Error('工厂队列或配方已变化，请重新选择产物');
+      if (!costs.length) return;
+      const { available } = await readOrderReservedStock(client, protocol, config, { player, settings, enabled, itemIds: costs.map(cost => cost.id) });
+      for (const { id, num } of costs) {
+        const free = Math.max(0, (available.get(id) ?? 0) - (beforeInsertSend ? resourceReserve(settings, id) || 0 : 0));
+        if (free < num) throw new Error(displayMaterial(config, id) + '不足，扣除预留后可用 ' + free + '，本次需要 ' + num);
+      }
+    },
+  });
+  if (entry.status === 'unknown') return { confirmed: false, label: step.displayFactory + ' · ' + step.label + '，结果待核对' };
+  if (!entry.ok) throw Object.assign(new Error(entry.error || '工厂排产未完成，请刷新后重试'), {
+    notSent: !!(entry.failureError?.notSent || entry.failureError?.prompt && entry.failureError.request === step.request),
+  });
+  return { confirmed: true, label: step.displayFactory + '已安排生产' + name + ' ×1' };
+}
+
+export async function speedUpProduction(client, protocol, target, { player, enabled, config, getSettings }) {
+  const { kind, buildingId, index, productId, finishTime, maxUse } = target;
+  const farm = kind === 'farm';
+  if ((!farm && kind !== 'factory') || typeof buildingId !== 'string' || !buildingId
+    || typeof productId !== 'string' || !productId || !Number.isSafeInteger(finishTime) || finishTime <= 0
+    || !Number.isSafeInteger(maxUse) || maxUse <= 0
+    || (!farm && (!Number.isSafeInteger(index) || index < 0 || index > 2147483647))) {
+    throw new Error('请刷新后选择正在生产的格子或生长中的农田');
+  }
+  const request = farm ? 'FarmSpeedUpRequest' : 'SpeedUpFactoryProduceRequest';
+  if (!protocol[request]) throw new Error('当前游戏协议不支持这项加速');
+  if (!enabled() || !player) throw new Error('账号连接已变化，请刷新建筑一览');
+  const bag = farmInventory(normalize(await client.request('AllItemRequest', {}, 'AllItemResponse')));
+  const useNum = Math.min(maxUse, bag.get(SPEED_UP_ITEM) ?? 0);
+  if (!useNum) throw new Error('加速器库存为 0');
+  const speedUp = { type: SPEED_UP_ITEM_TYPE, useNum };
+  const step = {
+    kind: farm ? 'farm' : 'speedUpProduce', request, manualCheck: true,
+    body: farm ? { buildingId, param: speedUp } : { buildingId, index, speedUp },
+    verify: { productId, finishTime }, costs: [{ id: SPEED_UP_ITEM, num: useNum }],
+    label: buildingId + ' · 加速' + productId,
+  };
+  const { results: [entry] } = await runWorld(client, protocol, { actions: [step] }, { player, enabled, allowMutate: true });
+  if (!entry?.ok) throw new Error(entry?.error || '账号状态已变化，已取消加速');
+  if (entry.status !== 'confirmed') return { confirmed: false, label: step.label + '，结果待同步' };
+  const spent = entry.step.costs[0].num;
+  const result = { confirmed: true, useNum: spent, label: step.label + '，已使用 ' + spent + ' 个加速器' };
+  if (farm || !enabled()) return result;
+  // The game's factory button collects this factory's finished products after acceleration.
+  const type = makeTypeResolver(config)(buildingId) ?? buildingId.replace(/^\d+/, '');
+  const canCollect = () => !getSettings?.()?.factory?.blockedCollectionTypes?.includes(type);
+  if (!canCollect()) return result;
+  try {
+    const water = normalize(await client.request('OnWaterRequest', {}, 'OnWaterResponse'));
+    const factory = water.building?.find(b => b.buildingId === buildingId)?.factory;
+    if (factory?.finishedProducts?.length && enabled()) {
+      await confirmFactoryProductionBeforeHarvest(client, protocol, buildingId, { player, enabled });
+      if (!enabled() || !canCollect()) return result;
+      const reply = await client.request('GainFactoryProduceRequest', { buildingId }, 'GainFactoryProduceResponse');
+      result.label += reply?.products?.asset?.length ? '，已收取成品' : '，成品领取结果待同步';
+    }
+  } catch (error) {
+    result.label += '，成品领取待核对：' + error.message;
+  }
+  return result;
+}
+
+// 名单可能在计划生成后变更。批量收取只发送仍允许的建筑，空批次不能发给服务端。
+function checkCollectionTargets(step, blocked, config) {
+  if (!blocked?.length) return step;
+  if (step.request === 'FarmHarvestRequest') {
+    if (blocked.includes('农田')) throw new AutomationSkip('农田已设置禁止自动领取');
+    return step;
+  }
+  const resolveType = makeTypeResolver(config);
+  const typeOf = id => resolveType(id) ?? id.replace(/^\d+/, '');
+  if (step.kind === 'gainFactory') {
+    if (blocked.includes(typeOf(step.body.buildingId))) throw new AutomationSkip('此工厂已设置禁止自动领取');
+    return step;
+  }
+  const ids = step.body.buildingId.filter(id => !blocked.includes(typeOf(id)));
+  if (!ids.length) throw new AutomationSkip('这些建筑已设置禁止自动领取');
+  if (ids.length === step.body.buildingId.length) return step;
+  const names = ids.map(buildingId => displayBuilding(config, { buildingId, type: typeOf(buildingId) }));
+  return { ...step, body: { ...step.body, buildingId: ids }, label: '收取建筑产物：' + names.join('、') };
 }
 
 // 逐条执行。同类动作失败就跳过该类的剩余动作；被服务端拒过的具体动作记进 rejected，
@@ -1178,14 +2114,31 @@ export async function runWorld(client, protocol, plan, {
   onStep,
   enabled = () => true,
   config, player, cargoEnabled = () => false,
-  settings = null, getSettings, usage, getUsage, beforeStep, afterStep, cancelStep,
+  settings = null, getSettings, getBlockedCollectionTypes, usage, getUsage, beforeStep, afterStep, cancelStep,
 } = {}) {
   if (!allowMutate) throw new Error('海面自动化会改变账号状态，需要 --yes');
   const results = [];
   const blocked = new Set();
   const failedRecipes = new Set();
   const confirmedBorrow = new Map();
-  for (const step of plan.actions) {
+  const checkFactoryStep = step => {
+    const recipe = rowsOf(config, 'BuildingProduceCfg').find(row => row.itemId === step.body.productId);
+    const gate = factoryRecipeAvailability(recipe, client.festivals, Math.floor((Date.now() + (client.serverClockOffsetMs || 0)) / 1000));
+    if (recipe && !gate.allowed) throw new AutomationSkip(gate.reason);
+    const failures = factoryFailures.get(client), failure = failures?.get(JSON.stringify([step.request, step.body]));
+    if (failure && failure.signature === step.eligibilityKey && Date.now() < failure.until) {
+      throw new AutomationSkip('前次生产被明确拒绝，等待条件变化：' + failure.reason);
+    }
+    if (failure) failures.delete(JSON.stringify([step.request, step.body]));
+  };
+  const rememberFactoryFailure = (step, error) => {
+    if (!error?.prompt || error.request !== step.request) return;
+    const failures = factoryFailures.get(client) ?? new Map(); factoryFailures.set(client, failures);
+    failures.set(JSON.stringify([step.request, step.body]), { signature: step.eligibilityKey,
+      until: /limited item not available/i.test(error.message) ? Infinity : Date.now() + 300000, reason: error.message });
+  };
+  for (let stepIndex = 0; stepIndex < plan.actions.length; stepIndex++) {
+    const step = plan.actions[stepIndex];
     if (!enabled(step.kind)) continue;
     const currentSettings = getSettings?.() ?? settings;
     if (!step.manualCheck && !worldActionAllowed(currentSettings, step, config)) {
@@ -1196,6 +2149,41 @@ export async function runWorld(client, protocol, plan, {
     const resident = step.kind === 'finishOrder' || step.kind === 'denyOrder';
     const recipe = step.kind === 'startProduce' ? JSON.stringify(step.body) : null;
     if (recipe && failedRecipes.has(recipe)) continue;
+    // The wire request has no quantity field. Share preflight and settlement
+    // within one factory, but keep each write serial for Prompt attribution.
+    if (step.request === 'StartFactoryProduceRequest' && !step.response && config && exactAutomationId(player?.playerId)
+      && exactAutomationId(player?.worldId) && paramOf(config, SLOTS_PARAM) > 0
+      && protocol.OnWaterRequest && protocol.OnWaterResponse && protocol.AllItemRequest && protocol.AllItemResponse
+      && (!beforeStep || (afterStep && cancelStep))) {
+      const batch = [step];
+      for (let next = stepIndex + 1; next < plan.actions.length; next++) {
+        const candidate = plan.actions[next];
+        // A stale stock target can reject a whole batch at preflight. Settle
+        // demand jobs before validating optional refill jobs from the same factory.
+        if (candidate.request !== step.request || candidate.response || candidate.body.buildingId !== step.body.buildingId
+          || candidate.demandDriven !== step.demandDriven) break;
+        batch.push(candidate);
+      }
+      const result = await runFactoryProductionBatch(client, protocol, batch, {
+        config, player, settings, getSettings, enabled, beforeStep, afterStep, cancelStep, window,
+        checkStep(action) {
+          if (action.demandDriven === false && results.some(entry => !entry.ok && entry.step.demandDriven === true
+            && entry.step.request === action.request && entry.step.body.buildingId === action.body.buildingId)) {
+            throw new AutomationSkip('本轮同厂需求排产未确认，重新核对后再补库存');
+          }
+          if (action.needsConfirmedBorrow > (confirmedBorrow.get(action.body.productId) ?? 0)) throw new AutomationSkip('尚未确认居民订单已释放相应库存，稍后复查补产');
+          if (failedRecipes.has(JSON.stringify(action.body)) || rejected.has(stepKey(action))) throw new AutomationSkip('前次生产未确认或已被拒绝，暂不重复提交');
+          checkFactoryStep(action);
+        },
+      });
+      stepIndex += batch.length - 1;
+      for (const entry of result.results) {
+        if (entry.failureError) rememberFactoryFailure(entry.step, entry.failureError);
+        delete entry.failureError;
+        results.push(entry); onStep?.(entry);
+      }
+      continue;
+    }
     let entry;
     if (step.needsConfirmedBorrow > (confirmedBorrow.get(step.body?.productId) ?? 0)) {
       entry = { step, ok: false, skipped: true, error: '尚未确认居民订单已释放相应库存，稍后复查补产' };
@@ -1207,13 +2195,19 @@ export async function runWorld(client, protocol, plan, {
       // resource barrier, while a manual order keeps its own explicit consent.
       const localGuard = step.manualCheck || !beforeStep ? createActionGuard(client,
         () => step.manualCheck ? null : getSettings?.() ?? settings, null,
-        { player, enabled: () => enabled(step.kind) }) : null;
+        { player, config, enabled: () => enabled(step.kind) }) : null;
       const prepareAction = localGuard?.before ?? beforeStep;
       const finishAction = localGuard?.after ?? afterStep;
       const cancelAction = localGuard?.cancel ?? cancelStep;
-      let ticket = null, prepared = false, dispatched = false;
+      let ticket = null, prepared = false, dispatched = false, writePending = false;
       let actual = step;
       try {
+        // The official client waits for a business Response for planting. Keep
+        // Prompt attribution until that reply/timeout, not a short silent window.
+        const response = step.request === 'FarmPlantRequest' ? 'OkResponse' : step.response;
+        if (step.request === 'FarmPlantRequest' && (!protocol.OkResponse || !protocol.OnWaterRequest || !protocol.OnWaterResponse)) {
+          throw new AutomationSkip('当前协议不能确认农田播种结果');
+        }
         if (step.kind === 'finishOrder') {
           if (!protocol[step.response]) throw new Error('当前协议不能确认居民订单交付结果');
           // WorkerOrderPop spaces consecutive commits by at least two seconds.
@@ -1233,12 +2227,12 @@ export async function runWorld(client, protocol, plan, {
           }
         }
         if (['StartFactoryProduceRequest','SetFactoryAutoProduceRequest'].includes(step.request)) {
-          const recipe=rowsOf(config,'BuildingProduceCfg').find(row=>row.itemId===step.body.productId);
-          const gate=factoryRecipeAvailability(recipe,client.festivals,Math.floor((Date.now()+(client.serverClockOffsetMs||0))/1000));
-          if(recipe&&!gate.allowed)throw new AutomationSkip(gate.reason);
-          const failures=factoryFailures.get(client),failure=failures?.get(JSON.stringify([step.request,step.body]));
-          if(failure&&failure.signature===step.eligibilityKey&&Date.now()<failure.until)throw new AutomationSkip('前次生产被明确拒绝，等待条件变化：'+failure.reason);
-          if(failure)failures.delete(JSON.stringify([step.request,step.body]));
+          checkFactoryStep(step);
+        }
+        if (step.request === 'GainFactoryProduceRequest' && player) {
+          // A harvest would erase the queue/finished baseline needed to prove
+          // a previously unknown batch. Settle it before collecting products.
+          await confirmFactoryProductionBeforeHarvest(client, protocol, step.body.buildingId, { player, enabled: () => enabled(step.kind) });
         }
         if (step.request === 'SetFactoryAutoProduceRequest') {
           if (!currentSettings?.factory.cooperateNative) throw new Error('原生生产协同已关闭');
@@ -1252,9 +2246,33 @@ export async function runWorld(client, protocol, plan, {
           if (prior && Date.now() < prior.until) { results.push({step,skipped:true,reason:prior.pending?'前次目标调整待确认':'目标调整冷却中'}); continue; }
           checks.set(step.body.buildingId,{until:Date.now()+300000,pending:true});
         }
-        ticket = await prepareAction?.(actual);
+        let waterSnapshot, checkSpeedTime;
+        if (step.verify && (step.kind === 'speedUpProduce' || step.request === 'FarmSpeedUpRequest')) {
+          waterSnapshot = normalize(await client.request('OnWaterRequest', {}, 'OnWaterResponse'));
+          const building = waterSnapshot.building?.find(b => b.buildingId === step.body.buildingId);
+          const farm = step.request === 'FarmSpeedUpRequest';
+          const jobs = building?.factory?.factoryQ?.filter(row => (row.idx ?? 0) === step.body.index);
+          const job = farm ? building?.farm : jobs?.length === 1 ? jobs[0] : null;
+          const finishTime = farm ? job?.ripeTime : job?.finishTime;
+          const minutesLeft = () => Math.ceil((finishTime - Math.floor((Date.now() + (client.serverClockOffsetMs || 0)) / 1000)) / 60);
+          if (job?.productId !== step.verify.productId || finishTime !== step.verify.finishTime || minutesLeft() <= 0)
+            throw new AutomationSkip('目标生产格或农田已变化或完成，请刷新后再试');
+          const field = farm ? 'param' : 'speedUp';
+          const speedUp = step.body[field], useNum = Math.min(speedUp.useNum, minutesLeft());
+          if (useNum < speedUp.useNum) actual = { ...step, body: { ...step.body, [field]: { ...speedUp, useNum } },
+            costs: [{ id: SPEED_UP_ITEM, num: useNum }], label: step.manualCheck ? step.label : `使用 ${useNum} 个加速器加速${step.displayFactory}生产` };
+          checkSpeedTime = () => {
+            if (!enabled(step.kind) || minutesLeft() < useNum) throw new AutomationSkip('状态或剩余时间已变化，请重新加速');
+          };
+        }
+        ticket = await prepareAction?.(actual, { waterSnapshot });
         prepared = true;
-        if (!enabled(step.kind) || (!step.manualCheck && !worldActionAllowed(getSettings?.() ?? settings, actual, config))) {
+        checkSpeedTime?.();
+        const latestSettings = getSettings?.() ?? settings;
+        if (!step.manualCheck && (step.kind === 'collectProduct' || step.kind === 'gainFactory' || step.request === 'FarmHarvestRequest')) {
+          actual = checkCollectionTargets(actual, getBlockedCollectionTypes?.() ?? latestSettings?.factory?.blockedCollectionTypes, config);
+        }
+        if (!enabled(step.kind) || (!step.manualCheck && !worldActionAllowed(latestSettings, actual, config))) {
           if (prepared) await cancelAction?.(actual, ticket, { notSent: true });
           if(step.request==='SetFactoryAutoProduceRequest')nativeTargetChecks.get(client)?.delete(step.body.buildingId);
           continue;
@@ -1265,17 +2283,30 @@ export async function runWorld(client, protocol, plan, {
           if (session.get(step.body.index)?.key !== actual.orderKey) throw new Error('这条居民订单已刷新或已处理，请查看当前订单');
           session.delete(step.body.index); // A lost reply can still have consumed this slot.
         }
-        if (step.response && protocol[step.response]) {
-          dispatched = true;
-          const body = await client.request(step.request, step.body, step.response, timeout);
+        if (response && protocol[response]) {
+          if (step.request === 'FarmPlantRequest') {
+            const entries = factoryInsertions(player);
+            if (!step.beforePlantSend && actual.body.args.some(arg => entries[arg.buildingId]?.jobs?.length)) {
+              throw new AutomationSkip('农田正在为工厂插单补料');
+            }
+            step.beforePlantSend?.();
+          }
+          if (step.request === 'FarmHarvestRequest' && player) {
+            const entries = factoryInsertions(player);
+            if (actual.body.buildingId.some(id => entries[id]?.flight)) throw new AutomationSkip('插单播种待确认，稍后收获');
+          }
+          dispatched = writePending = true;
+          const body = await client.request(step.request, actual.body, response, timeout);
+          writePending = false;
           if (step.kind === 'finishOrder' && !body?.reward?.asset?.length) throw new Error('服务端尚未返回居民订单的交付奖励');
           for (const item of actual.weeklyBorrowed ?? []) confirmedBorrow.set(item.id, (confirmedBorrow.get(item.id) ?? 0) + item.num);
           entry = { step: actual, ok: true, body };
         } else {
           // 没有配套 Response：静默即成功，回包是 PromptResponse 就是被拒。
-          dispatched = true;
-          const sent = await client.sendWatch(step.request, step.body, { window });
-          entry = { step, ok: true, sent };
+          dispatched = writePending = true;
+          const sent = await client.sendWatch(step.request, actual.body, { window, beforeSend: checkSpeedTime });
+          writePending = false;
+          entry = { step: actual, ok: true, sent };
           if (step.request === 'SetFactoryAutoProduceRequest') {
             const water = normalize(await client.request('OnWaterRequest', {}, 'OnWaterResponse'));
             const confirmed = water.building?.find(b => b.buildingId === step.body.buildingId)?.factory?.autoProductId === step.body.productId;
@@ -1285,21 +2316,27 @@ export async function runWorld(client, protocol, plan, {
         }
         await finishAction?.(actual, ticket, entry);
       } catch (error) {
-        if (prepared && (!dispatched || error.prompt && error.request === actual.request)) await cancelAction?.(actual, ticket, { notSent: !dispatched, error });
-        if(['StartFactoryProduceRequest','SetFactoryAutoProduceRequest'].includes(step.request)&&error.prompt&&error.request===step.request){
-          const failures=factoryFailures.get(client)??new Map();factoryFailures.set(client,failures);
-          failures.set(JSON.stringify([step.request,step.body]),{signature:step.eligibilityKey,until:/limited item not available/i.test(error.message)?Infinity:Date.now()+300000,reason:error.message});
-        }
-        if(step.request==='SetFactoryAutoProduceRequest'&&(!dispatched||error.prompt&&error.request===step.request))nativeTargetChecks.get(client)?.delete(step.body.buildingId);
+        // A later read/settlement failure cannot prove the completed write was unsent.
+        const notSent = !dispatched || (writePending && error.notSent === true);
+        if (prepared) await cancelAction?.(actual, ticket, { notSent, error });
+        if (['StartFactoryProduceRequest','SetFactoryAutoProduceRequest'].includes(step.request)) rememberFactoryFailure(step, error);
+        if(step.request==='SetFactoryAutoProduceRequest'&&(notSent||error.prompt&&error.request===step.request))nativeTargetChecks.get(client)?.delete(step.body.buildingId);
         if (recipe && error.code !== 'AUTOMATION_SKIP') failedRecipes.add(recipe);
         // Each plot has independent prerequisites. A failed build must not
         // suppress other plots, or prevent a later fresh survey from retrying it.
-        if (error.code !== 'AUTOMATION_SKIP' && !resident && !['build', 'farm', 'upgrade', 'weekFactory', 'startProduce'].includes(step.kind)) {
+        if (error.code !== 'AUTOMATION_SKIP' && !resident && !['build', 'farm', 'upgrade', 'weekFactory', 'startProduce', 'speedUpProduce'].includes(step.kind)) {
           rejected.add(key);
           blocked.add(step.kind);
         }
         entry = { step, ok: false, ...(error.code === 'AUTOMATION_SKIP' ? { skipped: true } : {}), error: error.message };
+        if (error.stockWarning) entry.stockWarning = error.stockWarning;
+        if (step.request === 'FarmPlantRequest' && prepared && !notSent && !(error.prompt && error.request === actual.request)) {
+          entry.status = 'unknown';
+          entry.reason = '播种响应未确认：' + error.message;
+          await finishAction?.(actual, ticket, entry);
+        }
       }
+      linkOperationResult(entry, ticket);
     }
     results.push(entry);
     onStep?.(entry);
@@ -1313,7 +2350,7 @@ export async function runWorld(client, protocol, plan, {
 // 「哪些 gridIdx 是田、是什么类型」不在协议里也不在 591 张配置表里，只在 CDN bundle world_map 的
 // JsonAsset 里。地图首次读取时自动缓存到 work/cdn/，编码是 resType * 10000 + cityId。
 // 占田（ChallengeResFieldRequest）要求「该田所属城是我方城 + 有闲置且 durability > 0 的舰队」，
-// 账号没有舰队时这一步必然失败，所以本模块只做只读报告 + 显式手动占田/放弃，不做无人值守的自动占田。
+// 本模块保留 CLI 的只读报告与显式占田/放弃；总览快捷占领和可配置自动补位见 resource-field-automation.mjs。
 
 export const MAP_DIR = path.resolve(import.meta.dirname, '../work/cdn');
 
@@ -1344,18 +2381,20 @@ async function fetchMap(file, scenarioId) {
   return map;
 }
 
-export function loadMapAsset(id) {
+export function loadMapAsset(id, resources = activeResources()) {
   const scenarioId = id > 0 ? id : 1;
   if (!Number.isSafeInteger(scenarioId)) throw new Error('地图场景编号无效');
-  if (!mapLoads.has(scenarioId)) {
-    const file = mapPath(scenarioId);
+  const file = resources ? resources.mapFiles[scenarioId] : mapPath(scenarioId);
+  if (!file) throw new Error('当前资源版本中没有场景 ' + scenarioId + ' 的地图');
+  if (!mapLoads.has(file)) {
     const job = (async () => {
       try { return parseMap(JSON.parse(fs.readFileSync(file, 'utf8')), file, scenarioId); }
-      catch { return fetchMap(file, scenarioId); }
-    })().catch(error => { mapLoads.delete(scenarioId); throw error; });
-    mapLoads.set(scenarioId, job);
+      catch (error) { if (resources) throw error; return fetchMap(file, scenarioId); }
+    })().catch(error => { mapLoads.delete(file); throw error; });
+    mapLoads.set(file, job);
+    if (mapLoads.size > 16) mapLoads.delete(mapLoads.keys().next().value);
   }
-  return mapLoads.get(scenarioId);
+  return mapLoads.get(file);
 }
 
 function parseMap(raw, file, scenarioId) {
@@ -1371,6 +2410,7 @@ function parseMap(raw, file, scenarioId) {
     tileWidth: mapInfo?.tileWidth ?? 0,
     tileHeight: mapInfo?.tileHeight ?? 0,
     cityInfo,
+    pollutionData: data.pollutionData,
     cityAt(gridIdx) { return mapData[gridIdx] === undefined ? 0 : mapData[gridIdx] % 1000; },
     fieldCount: mapData.reduce((n, v) => n + (Math.floor(v / 10000) % 10 ? 1 : 0), 0),
     fieldAt(gridIdx) {

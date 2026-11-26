@@ -28,9 +28,9 @@ try {
     const file = path.join(directory, 'legacy.json'); fs.writeFileSync(file, JSON.stringify({ version: 1, accounts: { legacy: { settings: old, revision: 17 } } }));
     const original = fs.readFileSync(file), loaded = loadAutomationSettings('legacy', { file });
     assert.equal(loaded.revision, 17); assert.equal(loaded.settings.treasure.minDurabilityPercent, 91); assert.deepEqual(loaded.settings.treasure.followNames, ['原有名单']);
-    assert.equal(loaded.settings.treasure.participationMode, 'untilFull'); assert.equal(loaded.settings.treasure.autoRepair, true); assert.equal(loaded.settings.treasure.repeatAttack, true); assert.deepEqual(fs.readFileSync(file), original);
+    assert.equal(loaded.settings.treasure.participationMode, 'untilFull'); assert.equal(loaded.settings.treasure.autoRepair, false); assert.equal(loaded.settings.treasure.repeatAttack, false); assert.deepEqual(fs.readFileSync(file), original);
     const imported = importAutomationSettings({ format: 'crazywaterword-automation', version: 1, settings: old }); assert.deepEqual(imported, loaded.settings);
-    for (const [key, value] of [['participationMode', 'bad'], ['maxRepairCost', -1], ['dailyRepairPetrolLimit', -1], ['avoidPlayerIds', ['9e16']], ['avoidPlayerIds', ['9223372036854775808']]]) {
+    for (const [key, value] of [['participationMode', 'bad'], ['avoidPlayerIds', ['9e16']], ['avoidPlayerIds', ['9223372036854775808']]]) {
       const s = defaultSettings(); s.treasure[key] = value; assert.throws(() => validateSettings(s));
     }
   });
@@ -108,24 +108,23 @@ try {
     f.state.fleets[0].durability = 2000; p = await preview(f, s); assert.equal(p.actions[0].kind, 'treasureDispatch');
   });
 
-  await check('两种参与模式都服从预算与避战，打满后仅每次参与可继续', async () => {
+  await check('两种参与模式都服从库存与次数，打满后仅每次参与可继续', async () => {
     const f = treasureCycleFixture(), s = treasureCycleSettings(); f.state.stats.todayRewardTimes = 3;
     assert.equal((await preview(f, s)).actions.length, 0); low(f); assert.equal((await preview(f, s)).actions.length, 0);
     s.treasure.participationMode = 'always'; assert.equal((await preview(f, s)).actions[0].kind, 'treasureRepair');
     f.state.fleets[0].durability = 2000; assert.equal((await preview(f, s)).actions[0].kind, 'treasureDispatch');
-    s.treasure.petrolReserve = f.state.fuel; assert.equal((await preview(f, s)).actions.length, 0);
+    f.state.fuel = 499; assert.equal((await preview(f, s)).actions.length, 0); f.state.fuel = 500;
     s.treasure.petrolReserve = 0; s.treasure.dailyDispatchLimit = 1; assert.equal((await preview(f, s, { usage: { counters: { treasureDispatches: 1 } } })).actions.length, 0);
   });
 
-  await check('单次、每日维修上限及修后出征汽油保留量实际门控', async () => {
+  await check('旧汽油限制不再拦截维修，实际库存仍需覆盖维修和出征', async () => {
     const f = treasureCycleFixture(), s = treasureCycleSettings(); low(f);
-    s.treasure.maxRepairCost = 999; assert.equal((await preview(f, s)).actions.length, 0);
-    s.treasure.maxRepairCost = 1000; s.treasure.dailyRepairPetrolLimit = 999; assert.equal((await preview(f, s)).actions.length, 0);
-    s.treasure.dailyRepairPetrolLimit = 1000; assert.equal((await preview(f, s, { usage: { counters: { treasureRepairPetrol: 1 } } })).actions.length, 0);
-    s.treasure.petrolReserve = f.state.fuel - 1499; assert.equal((await preview(f, s)).actions.length, 0);
-    s.treasure.petrolReserve = f.state.fuel - 1500; assert.equal((await preview(f, s)).actions[0].costs[0].num, 1000);
-    s.treasure.maxRepairCost = s.treasure.dailyRepairPetrolLimit = 0; assert.equal((await preview(f,s,{usage:{counters:{treasureRepairPetrol:1000000}}})).actions[0].kind,'treasureRepair');
-    s.treasure.petrolReserve=f.state.fuel;assert.equal((await preview(f,s)).actions.length,0);
+    Object.assign(s.treasure, { maxRepairCost: 1, dailyRepairPetrolLimit: 1, petrolReserve: f.state.fuel });
+    assert.equal((await preview(f,s,{usage:{counters:{treasureRepairPetrol:1000000}}})).actions[0].kind,'treasureRepair');
+    f.state.fuel = 1499; assert.equal((await preview(f, s)).actions.length, 0);
+    f.state.fuel = 1500; assert.equal((await preview(f, s)).actions[0].costs[0].num, 1000);
+    assert.equal((await preview(f, s, { pendingFuel: 1 })).actions.length, 0);
+    await run(f,s); assert.equal(f.client.writes[0].name, 'RepairFleetRequest');
   });
 
   await check('没有合适货轮、每日派遣满额或关闭反复攻占时不做无用维修', async () => {
@@ -176,7 +175,7 @@ try {
     const war = await readCityWar(f.client, f.protocol, f.config, f.player, s.cityWar, { mapLoader: f.mapLoader });
     const p = planCityWar(war, s, { keys: other.keyRecords(), pendingPetrol: other.pendingCounters().treasurePetrol });
     assert.equal(p.actions.length, 0); assert.match(p.notes.join(' '), /巨轮维修结果待确认/);
-    const g = treasureCycleFixture(); low(g); s.treasure.petrolReserve = g.state.fuel - 1500;
+    const g = treasureCycleFixture(); low(g); g.state.fuel = 1500;
     assert.equal((await preview(g, s, { pendingFuel: 1 })).actions.length, 0);
   });
 
@@ -239,13 +238,90 @@ try {
     const api = async (account, route, body) => { const r = await fetch(base + route + '?account=' + account, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}); return { status: r.status, body: await r.json() }; };
     try {
       const initial = (await api('cycle-a', '/api/settings')).body; await api('cycle-b', '/api/settings'); const a = treasureCycleFixture(), b = treasureCycleFixture();
+      a.state.members.titleList[0].members[1].power = '234567890';
       b.state.members.titleList = [{ guildTitle: 2, members: [{ playerId: '9007199254741099', nickname: '乙账号盟友', guildTitle: 2 }] }]; b.state.members.total = 1;
       for (const [id, f] of [['cycle-a', a], ['cycle-b', b]]) Object.assign(app.sessions.get(id), { client: f.client, player: f.player, paused: false });
-      assert.equal((await api('cycle-a', '/api/settings/players')).body.members.length, 3); assert.equal((await api('cycle-b', '/api/settings/players')).body.members[0].name, '乙账号盟友');
-      const s = initial.settings; Object.assign(s.treasure, { enabled: true, follow: true, followPlayerIds: ['9007199254740995'], avoidPlayerIds: ['9007199254740997'], fleetIds: ['1远征船'], participationMode: 'always' });
+      const guildMembers = (await api('cycle-a', '/api/settings/players')).body.members;
+      assert.equal(guildMembers.length, 3);
+      assert.equal(guildMembers.find(row => row.id === '9007199254740995').power, '234567890');
+      assert.equal(guildMembers.find(row => row.id === '9007199254740997').power, undefined);
+      assert.equal((await api('cycle-b', '/api/settings/players')).body.members[0].name, '乙账号盟友');
+      const readWorld = (account, page) => fetch(base + '/api/settings/players?scope=world&account=' + account + (page ? '&rankPage=' + page : ''));
+      const first = '9007199254741103', second = '9007199254741105';
+      const ranked = '9007199254741107', contact = '9007199254741109', nextId = '9007199254741111';
+      const worldRequests = [];
+      let failNextPage = true;
+      const originalRequest = a.client.request;
+      a.client.request = async (request, args) => {
+        worldRequests.push(request);
+        if (request === 'RankRequest') {
+          assert.equal(args.rankType, a.protocol.RankType.PLAYER_POWER);
+          if (args.page === 2 && failNextPage) throw Error('模拟榜单暂未同步');
+          const rows = args.page === 1 ? [{ playerId: ranked, nickname: '榜上船长' }] : [
+            { playerId: ranked, nickname: '榜上船长' }, { playerId: nextId, nickname: '第二页船长', rankValue: '9007199254741101' },
+            { playerId: contact, nickname: '私聊船长', rankValue: 100000 }];
+          return a.protocol.RankResponse.decode(a.protocol.RankResponse.encode({ rankData: rows, maxPage: 2 }).finish());
+        }
+        if (request === 'PrivateChatListRequest') return { chats: [{ peer: { playerId: contact, nickname: '私聊船长' } },
+          { peer: { playerId: ranked, nickname: '榜上船长' } }] };
+        if (request === 'WorldInfoRequest') return { fleets: [{ owner: { playerId: first, nickname: '同名对手', guildIdx: 7 } },
+          { owner: { playerId: a.player.playerId, nickname: '我' } }] };
+        if (request === 'ChatRecordRequest') return { message: [
+          { content: {}, sender: { playerId: second, nickname: '同名对手', guildIdx: 8 } },
+          { content: {}, sender: { playerId: first, nickname: '旧消息' } },
+          { content: { systemMsgId: '系统' }, sender: { playerId: '123', nickname: '公告' } }] };
+        throw Error('本轮黑名单未同步');
+      };
+      const candidates = await (await readWorld('cycle-a')).json();
+      assert.match(candidates.reason, /黑名单/);
+      assert.deepEqual(candidates.members.filter(row => row.name === '同名对手'), [{ id: first, name: '同名对手', guildIdx: 7, source: '世界舰队' },
+        { id: second, name: '同名对手', guildIdx: 8, source: '世界聊天' }]);
+      assert.equal(candidates.members.length, 4);
+      assert.equal(candidates.members.find(row => row.id === contact).source, '私聊联系人');
+      assert.equal(candidates.members.find(row => row.id === ranked).source, '战力榜');
+      assert.deepEqual([candidates.rankPage, candidates.rankPages], [1, 2]);
+      worldRequests.length = 0;
+      assert.equal((await readWorld('cycle-b', 2)).status, 400);
+      assert.equal((await readWorld('cycle-a', 3)).status, 400);
+      assert.equal((await readWorld('cycle-a', 2)).status, 400);
+      failNextPage = false;
+      const more = await (await readWorld('cycle-a', 2)).json();
+      assert.equal(more.members.length, 5);
+      assert.equal(more.rankPage, 2);
+      assert.equal(more.members.find(row => row.id === nextId).name, '第二页船长');
+      assert.equal(more.members.find(row => row.id === nextId).power, '9007199254741101');
+      assert.equal(more.members.find(row => row.id === contact).power, '100000');
+      assert.deepEqual(await (await readWorld('cycle-a', 2)).json(), more);
+      assert.deepEqual(worldRequests, ['RankRequest', 'RankRequest']);
+      a.client.request = originalRequest;
+      const s = initial.settings; Object.assign(s.treasure, { enabled: true, autoRepair: true, follow: true, followPlayerIds: ['9007199254740995'], avoidPlayerIds: ['9007199254740997'], fleetIds: ['1远征船'], participationMode: 'always' });
+      s.treasure.chasePlayerIds = [first, nextId];
       const saved = await api('cycle-a', '/api/settings', { settings: s, revision: initial.revision, baseRevision: initial.baseRevision }); assert.equal(saved.status, 200);
       assert.equal((await api('cycle-b', '/api/settings')).body.settings.treasure.participationMode, 'untilFull');
       assert.deepEqual(importAutomationSettings(exportAutomationSettings(saved.body.settings)).treasure, s.treasure);
+      assert.deepEqual(saved.body.playerNames[first], { name: '同名对手', previous: [] });
+      assert.deepEqual(saved.body.playerNames[nextId], { name: '第二页船长', previous: [], power: '9007199254741101' });
+      assert.equal(saved.body.playerNames[second], undefined);
+      assert.equal((await api('cycle-b', '/api/settings')).body.playerNames[first], undefined);
+      const id = s.treasure.followPlayerIds[0], refresh = account => fetch(base + '/api/settings/player-names?account=' + account + '&ids=' + id);
+      const previousRequest = a.client.request;
+      let name = '原名', power = 345678901;
+      a.client.request = (request, body, ...rest) => {
+        if (request !== 'OtherPlayerInfoRequest') return previousRequest(request, body, ...rest);
+        assert.equal(body.playerId, id);
+        return { nickname: name, power };
+      };
+      assert.deepEqual((await (await refresh('cycle-a')).json()).playerNames[id], { name, previous: ['同名盟友'], power: '345678901' });
+      power = 456789012;
+      assert.deepEqual((await (await refresh('cycle-a')).json()).playerNames[id], { name, previous: ['同名盟友'], power: '456789012' });
+      name = '新名';
+      power = undefined;
+      assert.deepEqual((await (await refresh('cycle-a')).json()).playerNames[id], { name, previous: ['原名', '同名盟友'], power: '456789012' });
+      assert.equal((await refresh('cycle-b')).status, 400);
+      name = '';
+      const failed = await (await refresh('cycle-a')).json();
+      assert.deepEqual(failed.synced, []); assert.equal(failed.playerNames[id].name, '新名');
+      a.client.request = previousRequest;
       assert.equal((await api('cycle-a', '/api/settings/preview', {category:'world',settings:s})).body.actions.length,0,'没有跟随对象时不为其他货轮维修');
       a.state.members.titleList[0].members[1].nickname='指定盟友';
       a.state.targets[0].ownerGuildIdx=7;a.state.targets[0].ownerFleetNum=1;

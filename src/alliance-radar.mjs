@@ -3,6 +3,8 @@ export { radarDispatchConfirmed } from './fleet-settlement.mjs';
 import { fleetRecordReason, legacyFleetReservationReason } from './fleet-availability.mjs';
 import { normalize } from './worlds.mjs';
 import { exactAutomationId, automationWireId, resourceReserve } from './automation-policy.mjs';
+import { runRadarIdleRepair, radarRepairPending } from './radar.mjs';
+import { previouslySwept, readRadarSweep, runRadarSweep, settleRadarSweeps } from './radar-sweep.mjs';
 const nowOf=c=>Math.floor((Date.now()+(c.serverClockOffsetMs||0))/1000);
 const valid=(n,min=0)=>Number.isSafeInteger(n)&&n>=min;
 const busy=new WeakSet();
@@ -24,18 +26,32 @@ export async function readAllianceRadar(client,config,player){
  return {world,guild,events,fleets:own.fleets.map(f=>normalize({...f,state:f.state,durability:f.durability,maxDura:f.maxDura,curGridIdx:f.curGridIdx})),buildings:water.building,stock,fuel,cost};
 }
 const eventKey=(_snapshot,event)=>radarKey(event);
-export async function runAllianceRadar(client,config,player,{getSettings,ledger,enabled,report,canUseFleet=()=>true}){
- if(!enabled()||!getSettings()?.radar.enabled||busy.has(client))return;busy.add(client);
+export async function runAllianceRadar(client,config,player,{getSettings,ledger,protocol,enabled:callerEnabled,report,canUseFleet=()=>true}){
+ const moduleEnabled=()=>callerEnabled()&&getSettings()?.radar?.runEnabled!==false;
+ const enabled=()=>moduleEnabled()&&getSettings()?.radar?.enabled===true;
+ if(!moduleEnabled()||!(getSettings()?.radar.enabled||getSettings()?.radar.repairIdle)||busy.has(client))return;busy.add(client);
  const note=reason=>report({label:'联盟情报',skipped:true,reason});
  try{
+  await runRadarIdleRepair(client,protocol,config,{player,getSettings,ledger,enabled:moduleEnabled,report,canUseFleet});
+  if(!enabled())return;
   if(!ledger)throw Error('情报额度记录不可用');
   const baseline=ledger.keyRecords();
+  const sweep=await readRadarSweep(client,protocol??client.protocol,player);
+  if(!enabled())return;
+  if(sweep){
+    await runRadarSweep(client,sweep,player,{baseline,ledger,enabled,report});
+    return;
+  }
+  if(radarRepairPending(client)){note('舰队维修支出待确认，暂不派遣情报');return;}
+  const readStartedAt=Date.now();
   let s=await readAllianceRadar(client,config,player);
-  const changes=settleFleetSnapshot(ledger,{worldId:s.world,fleets:s.fleets,events:s.events,baseline,kinds:['radarSend']});
+  settleRadarSweeps(s,baseline,ledger);
+  const batchClaims=previouslySwept(s,baseline);
+  const changes=settleFleetSnapshot(ledger,{worldId:s.world,fleets:s.fleets,events:s.events,readStartedAt,baseline,kinds:['radarSend']});
   for(const change of changes)report({label:change.reason==='确认情报派遣'?'已确认前次联盟情报派遣':'已释放返航舰队的情报占用',ok:true,reason:change.reason});
   for(const e of s.events.filter(e=>e.state===4)){
    if(!enabled()||!getSettings().radar.enabled)return;
-   const key='radar-claim:'+s.world+':'+eventKey(s,e);if(ledger.hasKey(key))continue;
+   const key='radar-claim:'+s.world+':'+eventKey(s,e);if(ledger.hasKey(key)||batchClaims.has(radarKey(e)))continue;
    const ticket=ledger.reserve({},{},{},{uniqueKey:key,details:{kind:'radarClaim'}});
    try{const reply=await client.request('RadarGetRewardRequest',e.fixed?{}:{uid:automationWireId(e.uid)},'GotRewardResponse');
     if(!normalize(reply?.reward)?.asset?.length)throw Error('情报奖励回执未确认');ledger.confirm(ticket);report({label:'已领取完成的联盟情报奖励',ok:true});
@@ -46,7 +62,13 @@ export async function runAllianceRadar(client,config,player,{getSettings,ledger,
   const events=s.events.filter(e=>e.state===1&&p.types.includes(e.fixed?'fixed':e.pirate?'pirate':e.refugee?'refugee':e.collectRes?'collect':'spy'));
   if(!events.length){note('没有允许处理的待办情报');return;}
   const usedFleets=new Set(),attempted=new Set(),sentCosts=new Map(),stockCeiling=new Map(s.stock);
-  for(const r of Object.values(recordsInWorld(ledger.keyRecords(),s.world)))if(r.details?.kind==='radarSend'&&r.details.active!==false)for(const [id,cap]of Object.entries(r.details.materialCeilings??{}))if(valid(cap))stockCeiling.set(id,Math.min(stockCeiling.get(id)??0,cap));
+  for(const {confirmed,details} of Object.values(recordsInWorld(ledger.keyRecords(),s.world))){
+   if(details?.kind!=='radarSend'||(confirmed&&details.active===false))continue;
+   // 解锁舰队后，未确认交付的材料仍按原库存上限预留。
+   for(const [id,cap] of Object.entries(details.materialCeilings??{})){
+    if(valid(cap))stockCeiling.set(id,Math.min(stockCeiling.get(id)??0,cap));
+   }
+  }
   let fuelCeiling=s.fuel;
   // 请求逐个复核并提交，舰队在游戏内并行行动，不等待前一队完成。
   for(let slot=0;slot<p.fleetIds.length;slot++){
@@ -65,11 +87,10 @@ export async function runAllianceRadar(client,config,player,{getSettings,ledger,
    chosen={e,key};break;
   }
   if(!chosen){note('情报材料不足、未允许耗材或前次请求待确认');return;}
-  const pending=ledger.pendingCounters(),reserved=(pending.radarPetrol??0)+(pending.piratePetrol??0)+(pending.treasurePetrol??0)+(pending.cityWarPetrol??0) + (pending.worldBossPetrol ?? 0);
+  const pending=ledger.pendingCounters(),reserved=(pending.radarPetrol??0)+(pending.piratePetrol??0)+(pending.treasurePetrol??0)+(pending.cityWarPetrol??0) + (pending.worldBossPetrol ?? 0) + (pending.siliconPetrol ?? 0) + (pending.resourceFieldPetrol ?? 0);
   const ownPending=[...sentCosts].reduce((sum,[key,cost])=>sum+(!ledger.keyRecords()[key]?.confirmed?cost:0),0);
-  if(s.fuel-Math.max(0,reserved-ownPending)-s.cost<p.petrolReserve){note('出征后汽油低于保留量');return;}
-  if(p.dailyPetrolLimit>0&&(ledger.snapshot().counters.radarPetrol??0)+s.cost>p.dailyPetrolLimit){note('每日情报汽油预算不足，停止新增派遣');return;}
-  const ticket=ledger.reserve({radarPetrol:s.cost},{radarPetrol:p.dailyPetrolLimit||undefined},{},{uniqueKey:chosen.key,details:{kind:'radarSend',buildingId:fleet.buildingId,eventKey:eventKey(s,chosen.e),active:true,materialCeilings:Object.fromEntries((chosen.e.refugee?.requirements??[]).map(item=>[item.id,(s.stock.get(item.id)??0)-item.num]))}});
+  if(s.fuel-Math.max(0,reserved-ownPending)<s.cost){note('可用汽油不足以出征');return;}
+  const ticket=ledger.reserve({radarPetrol:s.cost},{},{},{uniqueKey:chosen.key,details:{kind:'radarSend',buildingId:fleet.buildingId,eventKey:eventKey(s,chosen.e),active:true,materialCeilings:Object.fromEntries((chosen.e.refugee?.requirements??[]).map(item=>[item.id,(s.stock.get(item.id)??0)-item.num]))}});
   if(!enabled()||settings!==getSettings()||legacyFleetReservationReason(client,fleet.buildingId)){ledger.cancel(ticket);return;}
   const body={...(chosen.e.fixed?{}:{uid:automationWireId(chosen.e.uid)}),fleetBuildingIds:[fleet.buildingId]};
   usedFleets.add(fleet.buildingId);attempted.add(chosen.key);

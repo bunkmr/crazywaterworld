@@ -10,10 +10,11 @@
 //   node tools/sync-art.mjs --fetch   # 缺的页面从 CDN 下载
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
+import { wechatCacheDirectories } from '../src/platform/client-paths.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { parsePackage, ITEM_TYPE } from '../src/fgui.mjs';
 import { getConfig } from '../src/config.mjs';
+import { activeResources } from '../src/resource-store.mjs';
 import { decrypt, inspectArchive } from './wxapkg.mjs';
 
 export const APPID = 'wx2ea52a972ea18e5e';
@@ -34,12 +35,17 @@ export const BUNDLES = [
   'ui_iconchip',
   'ui_iconaccess',
   'ui_preset',
+  'ui_formation',
   'ui_chat_iframe',
+  'ui_chat',
+  'ui_emoji',
   'ui_iconworker',
 ];
 // These UI packages also contain warehouse item sprites. Only fill configured
 // icon names absent from the primary packages, not similarly named UI widgets.
 const ITEM_BUNDLES = ['ui_iconactivity', 'ui_head_frame', 'ui_skin', 'ui_linkage_lsr', 'ui_iconoldactivity'];
+// The four image overrides on EmojiPop's group buttons, in game display order.
+const chatGroupIcons = new Map([['_0001_图层-4', 4], ['_0000_图层-3', 3], ['_0000_图层-2', 2], ['_0001_图层-1', 1]]);
 
 const BASE64_KEYS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 const B64 = new Map([...BASE64_KEYS].map((c, i) => [c, i]));
@@ -62,10 +68,7 @@ export function decodeUuid(uuid) {
 
 // 微信给小游戏单独划了一块缓存目录，目录名是账号哈希，这里挨个找哪个里面有 cacheList。
 export function findCacheDir() {
-  const users = path.join(os.homedir(), 'AppData', 'Roaming', 'Tencent', 'xwechat', 'radium', 'users');
-  if (!fs.existsSync(users)) return null;
-  for (const user of fs.readdirSync(users)) {
-    const dir = path.join(users, user, 'applet', 'local', APPID, 'usr', 'gamecaches');
+  for (const dir of wechatCacheDirectories(APPID)) {
     if (fs.existsSync(path.join(dir, 'cacheList.json'))) return dir;
   }
   return null;
@@ -74,6 +77,9 @@ export function findCacheDir() {
 // Use the active game's bundle versions: a cache may retain multiple versions
 // of the same bundle, each packing its sprites at different coordinates.
 function bundleVersions(cacheDir) {
+  const resources = activeResources();
+  if (resources?.bundleVersions) return { versions: resources.bundleVersions, fallback: false };
+  if (!cacheDir) return { versions: {}, fallback: true };
   const root = path.resolve(cacheDir, '../../../../packages', APPID);
   if (!fs.existsSync(root)) return { versions: {}, fallback: true };
   const files = fs.readdirSync(root).filter(v => /^\d+$/.test(v)).sort((a, b) => Number(b) - Number(a));
@@ -104,6 +110,7 @@ export function readCacheList(cacheDir) {
 }
 
 export function readBundleConfig(cacheDir, bundle) {
+  if (!cacheDir) return null;
   const dir = path.join(cacheDir, bundle);
   if (!fs.existsSync(dir)) return null;
   const files = fs.readdirSync(dir).filter(file => file.endsWith('.json'));
@@ -167,12 +174,14 @@ function resourceFile(name, url, ext) {
 async function main() {
   const allowFetch = process.argv.includes('--fetch');
   const cacheDir = findCacheDir();
-  if (!cacheDir) {
-    console.error('没找到微信小游戏缓存目录，先在电脑上打开过一次游戏再试');
+  const { versions, fallback } = bundleVersions(cacheDir);
+  if (!cacheDir && !(allowFetch && Object.keys(versions).length)) {
+    console.error(allowFetch
+      ? '缺少图集版本清单。请在启用资源自动更新的环境中先运行 npm run sync-resources'
+      : '本地同步未找到微信素材缓存。可先运行 npm run sync-resources，再用 npm run sync-art -- --fetch 从 CDN 下载');
     process.exit(1);
   }
-  const byUrl = readCacheList(cacheDir);
-  const { versions, fallback } = bundleVersions(cacheDir);
+  const byUrl = cacheDir ? readCacheList(cacheDir) : new Map();
   const indexPath = path.join(ART_DIR, 'index.json');
   const previous = fs.existsSync(indexPath) ? JSON.parse(fs.readFileSync(indexPath, 'utf8')).icons : {};
   let itemNames;
@@ -244,6 +253,8 @@ async function main() {
     const pageFiles = new Map();
     for (const item of pkg.items) {
       if (item.type !== ITEM_TYPE.IMAGE || !item.name) continue;
+      if (bundle === 'ui_chat' && !chatGroupIcons.has(item.name)) continue;
+      if (bundle === 'ui_formation' && !['bg_formation', 'bg_position', 'bg_pos_2'].includes(item.name)) continue;
       if (ITEM_BUNDLES.includes(bundle) && (!itemNames.has(item.name) || icons[item.name])) continue;
       const sprite = pkg.sprites.get(item.id);
       if (!sprite) continue;
@@ -261,7 +272,10 @@ async function main() {
         incomplete.add(bundle);
         continue;
       }
-      icons[item.name] = { bundle, page, x: sprite.rect.x, y: sprite.rect.y, w: sprite.rect.width, h: sprite.rect.height, rotated: sprite.rotated };
+      let iconName = item.name;
+      if (bundle === 'ui_formation') iconName = bundle + '/' + item.name;
+      if (bundle === 'ui_chat') iconName = 'ui_chat/emoji-group-' + chatGroupIcons.get(item.name);
+      icons[iconName] = { bundle, page, x: sprite.rect.x, y: sprite.rect.y, w: sprite.rect.width, h: sprite.rect.height, rotated: sprite.rotated };
       pages[`${bundle}/${page}`] = true;
       withRect += 1;
     }

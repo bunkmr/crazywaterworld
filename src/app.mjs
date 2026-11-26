@@ -1,23 +1,67 @@
+import { shutdownSignals } from './platform/terminal.mjs';
+import { consoleHost } from './console-address.mjs';
 import fs from 'node:fs';
 import readline from 'node:readline';
-import { parseArgs } from 'node:util';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { parseArgs, promisify } from 'node:util';
 import { GameClient } from './client.mjs';
-import { loadProtocol } from './proto.mjs';
+import { getProtocol as loadProtocol } from './proto.mjs';
 import { createConsole, openBrowser } from './server.mjs';
-import { loadStore, saveStore, pickAccount, removeAccount, setActive, describeAccount, revealAccount, upsertAccount, ACCOUNTS_PATH, LEGACY_CREDENTIALS_PATH } from './accounts.mjs';
+import { loadStore, saveStore, pickAccount, removeAccount, setActive, describeAccount, revealAccount, matchingProfile, upsertAccount, ACCOUNTS_PATH, LEGACY_CREDENTIALS_PATH } from './accounts.mjs';
 import { listWorlds, listGroup, enterWorld, describeRole } from './worlds.mjs';
 import { collectState, summarize, formatState } from './game.mjs';
 import { ACTIONS, listActions, runAction, assertAllowed, buildBody } from './actions.mjs';
 import { normalize } from './worlds.mjs';
 import { getConfig } from './config.mjs';
-import { planHeroes, runHeroPlan, formatHeroPlan } from './heroes.mjs';
+import { readHeroGrowthPlan, heroStepLabel, runHeroPlan, formatHeroPlan } from './heroes.mjs';
 import { surveyDailies, runDailies, formatSurvey, planChests, planDailyGift } from './dailies.mjs';
 import { surveyTasks, runTasks, formatTaskPlan } from './tasks.mjs';
 import { surveyWorld, planWorld, runWorld, runWorldRound, formatWorldPlan, formatFieldReport, loadMapAsset, planFieldOccupy, planFieldGiveUp, SPEED_UP_ITEM, makeTypeResolver as resolveBuildingType, upgradeRow } from './world.mjs';
 import { runLoop, formatLoopRound, formatLoopStep } from './loop.mjs';
 import { runStages, stageFailureLimit } from './stages.mjs';
+import { loadAutomationSettings, createUsageLedger } from './automation-settings.mjs';
+import { afkClaimTime } from './afk-rewards.mjs';
+import { createActionGuard } from './automation-policy.mjs';
+import { guardRuntimeActions, validateRuntimeSettings } from './settings-runtime.mjs';
+import { assertResourcesReady } from './resource-store.mjs';
+import { createLineupExecutor, lineupRole } from './lineup-execution.mjs';
+import { readLineupRuntime, recoverLineup } from './lineup-runtime.mjs';
 import { createPhoneLogin } from './phone-login.mjs';
 import { worldName } from './world-name.mjs';
+import { createConsoleOutput } from './console-output.mjs';
+import { createResourceUpdater } from './resource-updater.mjs';
+
+let consoleOutput = null;
+
+// 长期挂机服务不能因为一次异步写文件失败（如杀软短暂占用导致 EPERM）
+// 就把整个进程带崩。记录到控制台日志便于排查，但保持服务继续运行。
+for (const signal of ['uncaughtException', 'unhandledRejection']) {
+  process.on(signal, (error) => {
+    const detail = error instanceof Error ? (error.stack || error.message) : String(error);
+    try { consoleOutput?.log?.({ level: 'error', category: 'system', message: `未捕获异常（${signal}）：${error?.message ?? detail}` }); }
+    catch { /* 日志失败不能再抛，避免递归 */ }
+    try { console.error(`[${signal}]`, detail); }
+    catch { /* ignore */ }
+  });
+}
+
+async function syncConsoleArt(output) {
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  process.once('exit', stop);
+  try {
+    const script = fileURLToPath(new URL('../tools/sync-art.mjs', import.meta.url));
+    const { stdout } = await promisify(execFile)(process.execPath, [script, '--fetch'], {
+      windowsHide: true, signal: controller.signal,
+    });
+    output.write('[艺术资源] ' + stdout.trim().split('\n', 1)[0]);
+  } catch (error) {
+    output.write('[艺术资源] 同步失败：' + (error.stderr?.trim() || error.message) + '。可运行 npm run sync-art -- --fetch 重试。');
+  } finally {
+    process.off('exit', stop);
+  }
+}
 
 const READ_ONLY_PROBES = [
   'AllResourceRequest',
@@ -54,6 +98,7 @@ function loadConfigSafe() {
   try {
     return getConfig();
   } catch (error) {
+    if (error.name === 'ResourceStaleError') throw error;
     console.log(`warn: 未加载配置表 (${error.message})`);
     return null;
   }
@@ -185,7 +230,7 @@ const asArray = (value) => (Array.isArray(value) ? value : []);
 
 // 一键领取：先采集状态判定哪些能领，再逐个执行，最后重新采集做前后对比。
 // 只包含领取类动作，不改动任何需要消耗资源的东西。
-function planLoot(ok, now, config = null, level = 1) {
+function planLoot(ok, now, config = null, level = 1, afkClaimHours) {
   const plan = [];
   const claimable = (list) => asArray(list).filter((task) => task.progress >= task.targetProgress && !task.rewardClaimed);
 
@@ -212,7 +257,8 @@ function planLoot(ok, now, config = null, level = 1) {
   for (const task of claimable(achievement?.task)) plan.push({ id: 'achievementDraw', params: { id: task.id }, why: `成就 ${task.id}` });
 
   const afk = ok.AfkInfoRequest?.afkInfo;
-  if (afk && afk.afkFinishTime > 0 && now >= afk.afkFinishTime) {
+  const claimTime = afkClaimTime(afk, afkClaimHours);
+  if (claimTime != null && now >= claimTime) {
     plan.push({ id: 'afkDraw', params: {}, why: '挂机本段收益' });
   }
   // 等级奖励的可领等级由 OfflineLvRewardCfg 决定，不是 rewardedLevel+1，也不能超过当前挂机等级。
@@ -264,7 +310,7 @@ const KEY_FIELDS = (ok) => {
 
 // 领取类动作：先判定后执行，最后重新采集对比。即发即弃的请求在断开前留出排空时间。
 async function loot({ allowMutate, dryRun = false }) {
-  const { url, login } = loadCredentials();
+  const { url, login, account } = loadCredentials();
   const protocol = loadProtocol();
   const client = new GameClient({ url, protocol });
   client.on('warn', (message) => console.log(`warn: ${message}`));
@@ -276,8 +322,8 @@ async function loot({ allowMutate, dryRun = false }) {
   const config = loadConfigSafe();
   try {
     const before = (await collectState(client, protocol)).ok;
-    const now = Date.now() / 1000;
-    const plan = planLoot(before, now, config, loginRole?.level ?? 1);
+    const now = (Date.now() + (client.serverClockOffsetMs || 0)) / 1000;
+    const plan = planLoot(before, now, config, loginRole?.level ?? 1, loadAutomationSettings(account.id).settings.afk.claimIntervalHours);
 
     console.log(`\n可领取 ${plan.length} 项:`);
     for (const step of plan) console.log(`  ${step.id} ${JSON.stringify(step.params)} — ${step.why}`);
@@ -340,7 +386,7 @@ async function act({ id, params, allowMutate }) {
 
 // 英雄养成：先按客户端红点条件算计划，--dry 只打印，--yes 才真发请求。
 async function heroes({ allowMutate, dryRun, allowUniversal }) {
-  const { url, login } = loadCredentials();
+  const { url, login, account } = loadCredentials();
   const protocol = loadProtocol();
   const client = new GameClient({ url, protocol });
   client.on('warn', (message) => console.log(`warn: ${message}`));
@@ -349,16 +395,14 @@ async function heroes({ allowMutate, dryRun, allowUniversal }) {
   const response = await client.connect(login);
   const config = loadConfigSafe();
   try {
-    const heroList = await client.request('AllHeroRequest', {}, 'AllHeroResponse', 15000);
-    const itemList = await client.request('AllItemRequest', {}, 'AllItemResponse', 15000);
-    const counts = new Map();
-    for (const item of itemList.items ?? []) {
-      const id = item.itemId ?? item.id;
-      counts.set(id, (counts.get(id) ?? 0) + Number(item.num ?? item.count ?? 0));
-    }
-    const itemNum = (id) => counts.get(id) ?? 0;
-    const playerLevel = describeRole(response.playerInfo).level;
-    const plan = planHeroes({ config, heroes: heroList.heroes ?? [], itemNum, playerLevel, allowUniversal });
+    const getSettings = () => {
+      const { settings } = loadAutomationSettings(account.id);
+      validateRuntimeSettings(settings, loadConfigSafe());
+      if (!allowUniversal) settings.heroes.universal = false;
+      return settings;
+    };
+    const player = response.playerInfo, playerLevel = player.level;
+    const { plan } = await readHeroGrowthPlan(client, config, player, getSettings());
     console.log(`玩家等级 ${playerLevel}，英雄等级上限 ${plan.maxLevel}，星级上限 ${plan.maxStar}`);
     console.log(formatHeroPlan(plan));
     const requests = plan.steps.reduce((sum, step) => sum + (step.kind === 'level' ? step.count : 1), 0);
@@ -368,12 +412,18 @@ async function heroes({ allowMutate, dryRun, allowUniversal }) {
       console.log('\n--dry：只列计划，未执行');
       return;
     }
+    const enabled = () => client.connected;
+    const guard = guardRuntimeActions(createActionGuard(client, getSettings, createUsageLedger(account.id), { player, enabled }), () => {
+      assertResourcesReady({ resources: config?.resources });
+      validateRuntimeSettings(getSettings(), config);
+    });
     await runHeroPlan(client, protocol, plan, {
       allowMutate,
+      config, player, getSettings, enabled, beforeAction: guard.before, afterAction: guard.after, cancelAction: guard.cancel,
       timeout: 8000,
       onStep: (entry) => {
         const step = entry.step;
-        const label = step.kind === 'level' ? `${step.heroId} 目标 lv${entry.targetLevel}` : step.kind === 'star' ? `${step.heroId} ${step.to}星` : `${step.heroId} 技能${step.slot + 1}`;
+        const label = heroStepLabel(step, entry.targetLevel);
         if (entry.skipped) console.log(`  - ${label} 已跳过：${entry.error}`);
         else console.log(entry.ok ? `  . ${label}` : `  x ${label} 失败: ${entry.error}`);
       },
@@ -388,7 +438,7 @@ async function heroes({ allowMutate, dryRun, allowUniversal }) {
 
 // 日常：先只读探一遍（--dry 到这里就够），--yes 才执行，--paid 才允许花钻石的动作。
 async function dailies({ allowMutate, dryRun, allowPaid }) {
-  const { url, login } = loadCredentials();
+  const { url, login, account } = loadCredentials();
   const protocol = loadProtocol();
   const client = new GameClient({ url, protocol });
   client.on('warn', (message) => console.log(`warn: ${message}`));
@@ -399,7 +449,8 @@ async function dailies({ allowMutate, dryRun, allowPaid }) {
   try {
     const loginRole = describeRole(response.playerInfo);
     console.log(`login ok: ${loginRole?.nickname} world=${loginRole?.worldName ?? loginRole?.worldId}`);
-    const survey = await surveyDailies(client, protocol, { config, player: response.playerInfo });
+    const surveyOptions = { config, player: response.playerInfo, afkClaimHours: loadAutomationSettings(account.id).settings.afk.claimIntervalHours };
+    const survey = await surveyDailies(client, protocol, surveyOptions);
     console.log(`\n${formatSurvey(survey)}\n`);
     for (const entry of survey.tasks) {
       for (const action of entry.actions ?? []) console.log(`  ${entry.task.id} ${action.request} ${JSON.stringify(action.body)} — ${action.note} (${action.cost})`);
@@ -422,7 +473,7 @@ async function dailies({ allowMutate, dryRun, allowPaid }) {
 
     // 完成数变化只认服务端回包，重新拉一次对照。
     await new Promise((resolve) => setTimeout(resolve, 1200));
-    const after = await surveyDailies(client, protocol, { config, player: response.playerInfo });
+    const after = await surveyDailies(client, protocol, surveyOptions);
     console.log('\n任务进度对比:');
     const before = new Map(survey.tasks.map((entry) => [entry.task.id, entry.task]));
     for (const entry of after.tasks) {
@@ -486,7 +537,8 @@ async function tasks({ allowMutate, dryRun }) {
 // 海面世界：收成品 / 竣工 / 交单 / 排产 / 余料升级建筑。--dry 只列计划，--yes 才真发请求。
 // --speed-up 才允许花「加速器」（钻石永远不碰）；--reroll 才允许拒绝材料不齐的订单。
 async function world({ allowMutate, dryRun, allowSpeedUp, allowReroll }) {
-  const { url, login } = loadCredentials();
+  const { url, login, account } = loadCredentials();
+  const getBlockedCollectionTypes = () => loadAutomationSettings(account.id).settings.factory.blockedCollectionTypes;
   const protocol = loadProtocol();
   const client = new GameClient({ url, protocol });
   client.on('warn', (message) => console.log(`warn: ${message}`));
@@ -497,7 +549,7 @@ async function world({ allowMutate, dryRun, allowSpeedUp, allowReroll }) {
   try {
     console.log(`login ok: ${describeRole(response.playerInfo)?.nickname} lv${describeRole(response.playerInfo)?.level}`);
     const survey = await surveyWorld(client, protocol, { config, player: response.playerInfo });
-    const plan = planWorld(survey, { config, allowSpeedUp, allowReroll });
+    const plan = planWorld(survey, { config, allowSpeedUp, allowReroll, blockedCollectionTypes: getBlockedCollectionTypes() });
     console.log(`\n${formatWorldPlan(survey, plan)}\n`);
     console.log(`共 ${plan.actions.length} 个动作${allowSpeedUp ? '' : '（未开 --speed-up，不会花' + SPEED_UP_ITEM + '）'}`);
 
@@ -508,7 +560,7 @@ async function world({ allowMutate, dryRun, allowSpeedUp, allowReroll }) {
 
     console.log('\n执行:');
     const { rejected } = await runWorldRound(client, protocol, plan, {
-      config, player: response.playerInfo, allowMutate,
+      config, player: response.playerInfo, allowMutate, getBlockedCollectionTypes,
       onStep: (entry) => {
         if (entry.skipped) console.log(`  - ${entry.step.label} 跳过: ${entry.error}`);
         else console.log(entry.ok ? `  . ${entry.step.label}` : `  x ${entry.step.label} 失败: ${entry.error}`);
@@ -556,11 +608,11 @@ async function field({ sub, gridIdx, fleets, allowMutate }) {
     const player = response.playerInfo;
     let map = null;
     try {
-      map = await loadMapAsset(Number(player?.scenarioId ?? 0));
+      map = await loadMapAsset(Number(player?.scenarioId ?? 0), config?.resources ?? null);
     } catch (error) {
       console.log(`warn: 地图资源读取失败 (${error.message})`);
     }
-    const survey = await surveyWorld(client, protocol, { config, player });
+    const survey = await surveyWorld(client, protocol, { config, player, includeProductionTiming: false });
     console.log(formatFieldReport(survey, map));
 
     if (!sub) return;
@@ -598,7 +650,7 @@ async function field({ sub, gridIdx, fleets, allowMutate }) {
 
 // 自动循环：任务 → 日常 → 海面，每轮之间睡 --every 秒。必须显式开，Ctrl-C 收尾后退出。
 async function loopCli({ allowMutate, rounds, everySeconds, allowSpeedUp, allowReroll, allowPaid }) {
-  const { url, login } = loadCredentials();
+  const { url, login, account } = loadCredentials();
   const protocol = loadProtocol();
   const client = new GameClient({ url, protocol });
   client.on('warn', (message) => console.log(`warn: ${message}`));
@@ -609,15 +661,31 @@ async function loopCli({ allowMutate, rounds, everySeconds, allowSpeedUp, allowR
     stop.aborted = true;
     console.log('\n收到 Ctrl-C：本轮结束后退出');
   };
+  const resources = createResourceUpdater({ onEvent: ({ message }) => console.log(message) });
   process.on('SIGINT', onSigint);
   try {
+    await resources.start();
+    if (stop.aborted) return;
     const response = await client.connect(login);
     const config = loadConfigSafe();
     const player = response.playerInfo;
+    if (allowMutate && readLineupRuntime(account.id).pending) {
+      await recoverLineup(client, { accountId: account.id, role: lineupRole(player) });
+    }
+    const executeBattle = createLineupExecutor(client, {
+      accountId: account.id, getPlayer: () => player,
+      getSettings: () => loadAutomationSettings(account.id).settings,
+      getConfig: loadConfigSafe, enabled: () => client.connected && !stop.aborted,
+    });
     console.log(`login ok: ${describeRole(player)?.nickname} lv${describeRole(player)?.level}，${rounds > 0 ? `共 ${rounds} 轮` : '一直跑（Ctrl-C 停）'}，间隔 ${everySeconds}s`);
     console.log(`开关: 加速=${allowSpeedUp ? '开(只花' + SPEED_UP_ITEM + ')' : '关'} 拒绝重刷=${allowReroll ? '开' : '关'}`);
     await runLoop(client, protocol, {
       config,
+      getHeroSettings: () => loadAutomationSettings(account.id).settings,
+      getAfkSettings: () => loadAutomationSettings(account.id).settings,
+      getBlockedCollectionTypes: () => loadAutomationSettings(account.id).settings.factory.blockedCollectionTypes,
+      heroUsageLedger: createUsageLedger(account.id),
+      refreshConfig: loadConfigSafe,
       player,
       rounds,
       everyMs: everySeconds * 1000,
@@ -626,10 +694,12 @@ async function loopCli({ allowMutate, rounds, everySeconds, allowSpeedUp, allowR
       allowSpeedUp,
       allowReroll,
       stop,
+      executeBattle,
       onRound: (summary) => console.log(`\n${formatLoopRound(summary)}`),
       onStep: entry => console.log('  ' + formatLoopStep(entry)),
     });
   } finally {
+    await resources.stop();
     process.off('SIGINT', onSigint);
     client.stop();
   }
@@ -687,19 +757,19 @@ async function accountsCli(args) {
     });
     if (values.help) {
       console.log(`node src/app.mjs accounts login-phone --phone <手机号或账号> [--password 密码 | --code 短信验证码]
-  可选: --label 备注  --probe  --save  --yes  --connect
-默认只打印结果，不加 --save 不写入；新 openId 需要 --yes 才写入。也可用 CW_PHONE / CW_PHONE_PASSWORD / CW_PHONE_CODE。`);
+  可选 --label 备注  --probe  --save  --yes  --connect
+账号在加 --save 后保存，新 openId 还需 --yes。设备档案首次自动生成并持久复用。也可用 CW_PHONE / CW_PHONE_PASSWORD / CW_PHONE_CODE。`);
       return;
     }
     const phone = values.phone ?? process.env.CW_PHONE;
     if (!phone) throw new Error('缺少 --phone（手机号或账号），也可设置 CW_PHONE');
+    const client = createPhoneLogin();
     let password = values.password ?? process.env.CW_PHONE_PASSWORD;
-    const code = values.code ?? process.env.CW_PHONE_CODE;
+    let code = values.code ?? process.env.CW_PHONE_CODE;
     if (!password && !code) password = await readSecret('登录密码（留空则改用已获取的短信验证码）: ');
     if (!password && !code) code = await readSecret('短信验证码: ');
     if (!password && !code) throw new Error('密码和短信验证码至少填一个');
 
-    const client = createPhoneLogin();
     const result = password
       ? await client.loginWithPassword(phone, password)
       : await client.loginWithSms(phone, code);
@@ -721,7 +791,7 @@ async function accountsCli(args) {
     console.log(`游戏 uid=${game.uid}`);
     console.log(`openId=${params.openId}  token=${client.mask(params.token)}  sign=${client.mask(params.sign)}`);
 
-    const existing = store.accounts.find((account) => account.id === params.openId);
+    const existing = matchingProfile(store, credential);
     if (!values.save) {
       console.log('未加 --save，未写入账号');
       return;
@@ -905,22 +975,47 @@ async function main() {
       return;
     }
     const maxFailures = stageFailureLimit(values['max-failures']);
-    const { url, login } = loadCredentials(values.account ?? process.env.CW_ACCOUNT ?? null);
+    const { url, login, account } = loadCredentials(values.account ?? process.env.CW_ACCOUNT ?? null);
     const config = getConfig();
     const client = new GameClient({ url, protocol: loadProtocol() });
     const controller = new AbortController();
     client.on('fatal', ({ reason }) => controller.abort(new Error(`连接中断：${reason}`)));
     client.on('close', () => controller.abort(new Error('游戏连接已断开')));
     client.on('error', (error) => controller.abort(error));
+    const allowMutate = !values.dry && (values.yes || process.env.CW_ALLOW_MUTATE === '1');
+    let stopRequested = false;
+    const onStop = () => {
+      if (stopRequested) return;
+      stopRequested = true;
+      controller.abort(new Error('已停止主线推关'));
+      console.log('\n正在停止主线推关，等待当前挑战与阵容还原');
+    };
+    const signals = shutdownSignals();
+    for (const signal of signals) process.on(signal, onStop);
     try {
       const { playerInfo } = await client.connect(login);
+      if (allowMutate && readLineupRuntime(account.id).pending) {
+        await recoverLineup(client, { accountId: account.id, role: lineupRole(playerInfo) });
+      }
+      const executeBattle = createLineupExecutor(client, {
+        accountId: account.id, getPlayer: () => playerInfo,
+        getSettings: () => loadAutomationSettings(account.id).settings,
+        getConfig: () => config, enabled: () => client.connected && !controller.signal.aborted,
+      });
       const result = await runStages(client, playerInfo, config, {
-        maxFailures, signal: controller.signal,
-        allowMutate: !values.dry && (values.yes || process.env.CW_ALLOW_MUTATE === '1'),
-        onBattle: ({ stage, won, failures }) => console.log(won ? `主线第 ${stage} 关胜利` : `第 ${stage} 关连续失败 ${failures} 次`),
+        maxFailures, signal: controller.signal, allowMutate, executeBattle,
+        onBattle: ({ stage, won, failures }) => {
+          if (won) playerInfo.mainlineStage = stage + 1;
+          console.log(won ? `主线第 ${stage} 关胜利` : `第 ${stage} 关连续失败 ${failures} 次`);
+        },
       });
       console.log(`本次通过 ${result.wins} 关。${result.reason}`);
+    } catch (error) {
+      if (!stopRequested || error.lineupRestorePending) throw error;
+      console.log(error.message);
+      process.exitCode = 130;
     } finally {
+      for (const signal of signals) process.off(signal, onStop);
       client.stop();
     }
     return;
@@ -1000,23 +1095,36 @@ async function main() {
   }
 
   const port = Number(process.env.CW_PORT ?? 17321);
-  const console_ = createConsole({ port });
-  const url = await console_.listen();
+  const output = consoleOutput = createConsoleOutput();
+  const restoreOutput = () => output.restore();
+  process.once('exit', restoreOutput);
+  const host = consoleHost(process.env, process.argv.slice(2));
+  const console_ = createConsole({ host, port, onLog: entry => output.log(entry), resourceUpdates: true });
+  const url = await console_.listen(output.start);
+  void syncConsoleArt(output);
+  let shuttingDown = false;
+  const shutdown = async signal => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    try { await console_.close(); }
+    catch (error) { output.write('关闭控制台失败：' + error.message); }
+    finally { await output.close(); process.exit(signal === 'SIGINT' ? 130 : 0); }
+  };
+  for (const signal of shutdownSignals()) process.once(signal, () => { void shutdown(signal); });
   const browser = process.env.CW_NO_BROWSER ? null : openBrowser(url);
-  if (process.env.CW_QUIET_START) {
-    console.log(url);
-  } else {
-    console.log(`console: ${url}${browser ? ` (via ${browser})` : ''}`);
+  if (!process.env.CW_QUIET_START) {
+    if (browser) output.write('已打开浏览器：' + browser);
     const store = loadStore();
     if (!store.accounts.length) {
-      console.log(`还没有账号：打开 ${url}，在「账号」页选择「从电脑微信添加」或「从电脑抖音添加」，再从对应客户端重新进入游戏。`);
+      output.write(`还没有账号：打开 ${url}，在「账号」页选择「从电脑微信添加」或「从电脑抖音添加」，再从对应客户端重新进入游戏。`);
     } else {
-      console.log(`账号 ${store.accounts.length} 个，当前: ${describeAccount(pickAccount(store, null)).title}`);
+      output.write(`账号 ${store.accounts.length} 个，当前: ${describeAccount(pickAccount(store, null)).title}`);
     }
   }
 }
 
-main().catch((error) => {
+main().catch(async (error) => {
+  await consoleOutput?.close();
   console.error(process.env.CW_DEBUG ? error : error.message);
   process.exitCode = 1;
 });

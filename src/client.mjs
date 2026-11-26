@@ -1,21 +1,29 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { EventEmitter } from 'node:events';
+import { channelType, decodeChatPushFallback } from './chat-wire.mjs';
 import { createCodec } from './codec.mjs';
+import { inspectGameFrame } from './frame-header.mjs';
+import { emitDiagnostic } from './trace-log.mjs';
+import { rememberTournament } from './tournament-state.mjs';
 
 export const MAX_SEQ = 2147483647;
 const HALF_SEQ = (MAX_SEQ - 1) / 2;
 const MEMBER_REQUESTS = new Set([
+  'RadarInfoRequest', 'RadarGetAllRewardsRequest',
+  'SeasonChestInfoRequest', 'SeasonChestOpenRequest',
   'GuildInfoRequest', 'GotGuildWelfarePackRequest', 'GuildAidListRequest', 'GuildCityInfoRequest',
-  'GuildTechInfoRequest', 'UpgradeGuildTechRequest', 'GuildOrderRequest', 'TradeGuildRadarRequest',
+  'GuildTechInfoRequest', 'UpgradeGuildTechRequest', 'GuildOrderRequest', 'TradeGuildRadarRequest', 'TradeCityReportRequest',
   'GuildAidHelpRequest', 'GuildAidAskRequest', 'MyGuildAidRequest', 'GotMyGuildAidRequest', 'GotGuildTitleRewardRequest',
+  'DeclareWarRequest', 'CancelDeclareWarRequest', 'SetAssembleCityRequest', 'CityRecruitDefenceRequest', 'MoveFleetsToCityRequest',
 ]);
 
 export const TICK_INTERVAL_MS = 1000;
-export const PING_TIMEOUT_MS = 1000;
+export const PING_TIMEOUT_MS = 10000;
+export const MAX_MISSED_PINGS = 3;
 export const LOGIN_TIMEOUT_MS = 15000;
 export const ACK_DELAY_MS = 1000;
-export const HEARTBEAT_DEADLINE_MS = 604800000 + TICK_INTERVAL_MS;
+export const HEARTBEAT_DEADLINE_MS = PING_TIMEOUT_MS * MAX_MISSED_PINGS;
 
 // 一次页面读取最多拦住普通请求这么久；各请求自身也有超时，这里只防读取卡死拖住挂机。
 const READ_GATE_LIMIT_MS = 20000;
@@ -47,11 +55,24 @@ export function isSeqNoInRange(seq, right) {
 export class GameClient extends EventEmitter {
   constructor({ url = DEFAULT_GATEWAY, protocol, login = null } = {}) {
     super();
+    // 各玩法在同一连接上注册独立推送观察器（均按连接单例）；保留有限上限以发现重复注册。
+    this.setMaxListeners(32);
+    this.on('message', ({ name, body }) => rememberTournament(this, name, body));
     this.url = url;
     this.login = login;
+    // Keep helpers and the wire codec on the same immutable protocol snapshot.
+    this.protocol = protocol;
     // v71 lacks this unsolicited v74 update. Reward claims read their state
     // from DailyTaskInfoResponse, so they don't need to consume its payload.
-    this.codec = createCodec(protocol, { optionalPush: 'SCTierTaskUpdate' });
+    // 这些推送业务不依赖其正文，协议表缺它们时跳过即可，不能因此断连。
+    // 注意：FarmHarvestResponse 是 FarmHarvestRequest 的业务响应（携带 reward），
+    // 不能列入跳过名单，否则收获结果会变成"待确认"。它由完整协议表负责解码。
+    // SCChatReceive / SCBatchChatReceive 是服务端主动推的聊天内容，挂机业务不依赖；
+    // 不同渠道/版本的服务端字段可能对不上协议表，解码失败时跳过即可，不能断连。
+    this.codec = createCodec(protocol, {
+      optionalPush: ['SCTierTaskUpdate', 'SCChatReceive', 'SCBatchChatReceive'],
+      fallback: decodeChatPushFallback,
+    });
     this.promptNames = protocol.Prompt ?? {};
     this.warnedAboutSkippedPush = false;
     this.state = 'IDLE';
@@ -63,6 +84,8 @@ export class GameClient extends EventEmitter {
     this.gapTimer = null;
     this.tickTimer = null;
     this.lastPingTimestamp = 0;
+    this.pingAttempts = new Map();
+    this.heartbeatNow = () => performance.now();
     this.lastResponseAt = 0;
     this.latencyMs = 0;
     this.serverClockOffsetMs = 0;
@@ -70,8 +93,12 @@ export class GameClient extends EventEmitter {
     this.watchers = [];
     this.sendOrder = 0;
     this.stopping = false;
+    this.closeReason = null;
+    this.loginAbort = null;
+    this.connectionEpoch = 0;
     this.readGate = null;
     this.readTail = null;
+    this.recentFrames = [];
   }
 
   get connected() {
@@ -84,8 +111,13 @@ export class GameClient extends EventEmitter {
   }
 
   async connect(loginBody = this.login, { timeout = LOGIN_TIMEOUT_MS } = {}) {
-    if (this.connected) throw new Error('already connected');
+    if (this.connected || this.loginAbort) throw new Error('already connected or connecting');
+    this.releaseRequests('旧连接已替换');
+    this.discardSocket('replaced');
     this.stopping = false;
+    this.closeReason = null;
+    this.recentFrames = [];
+    const epoch = ++this.connectionEpoch;
     this.setState('CONNECTING', this.url);
 
     const socket = new WebSocket(this.url);
@@ -101,14 +133,20 @@ export class GameClient extends EventEmitter {
       }, timeout);
       const cleanup = () => {
         clearTimeout(timer);
+        if (this.loginAbort === abort) this.loginAbort = null;
         socket.onopen = null;
         socket.onerror = null;
         socket.onclose = null;
         socket.onmessage = null;
       };
+      const abort = () => { cleanup(); reject(new Error('client stopped')); };
+      this.loginAbort = abort;
       socket.onopen = () => {
-        this.emit('frame', { dir: 'out', name: 'LoginRequest', seq: this.sendSeqNo, bytes: frame });
-        socket.send(frame);
+        try {
+          this.emit('frame', { dir: 'out', name: 'LoginRequest', seq: this.sendSeqNo, bytes: frame });
+          socket.send(frame);
+          this.rememberFrame('out', frame);
+        } catch (error) { cleanup(); reject(error); }
       };
       socket.onerror = () => {
         cleanup();
@@ -119,32 +157,45 @@ export class GameClient extends EventEmitter {
         reject(new Error(`socket closed during login: ${event.code} ${event.reason || ''}`));
       };
       socket.onmessage = (event) => {
+        this.rememberFrame('in', event.data);
         let decoded;
         try {
           decoded = this.codec.decode(event.data);
         } catch (error) {
+          this.diagnoseDecodeError(event.data, error, 'login');
           cleanup();
+          error.recoverable = false;
           reject(error);
           return;
         }
         cleanup();
         if (decoded.name !== 'LoginResponse') {
-          reject(new Error(`unexpected auth reply: ${decoded.name}`));
+          reject(Object.assign(new Error(`unexpected auth reply: ${decoded.name}`), { recoverable: false }));
           return;
         }
         resolve(decoded.body);
       };
     }).catch((error) => {
-      this.socket = null;
-      this.setState('FAILED', error.message);
+      const cause = this.stopping || epoch !== this.connectionEpoch ? 'stopped' : error.recoverable === false ? 'protocol' : 'network';
+      error.recoverable = cause === 'network';
+      // 旧登录的 Promise 可能在 stop 后、下一次 connect 已开始时才拒绝。
+      if (epoch === this.connectionEpoch) {
+        if (this.socket === socket) this.discardSocket('loginFailed');
+        this.closeReason = cause;
+        if (!this.stopping) this.setState('FAILED', error.message);
+      }
       throw error;
     });
 
+    if (this.stopping || this.socket !== socket) throw Object.assign(new Error('client stopped'), { recoverable: false });
+
     if (body.result !== 0) {
-      this.socket = null;
+      this.discardSocket('loginRejected');
+      this.closeReason = 'login-rejected';
       this.setState('REJECTED', `result=${body.result} ${body.errorMessage || ''}`);
       const error = new Error(`login rejected: result=${body.result} ${body.errorMessage || ''}`);
       error.loginResponse = body;
+      error.recoverable = false;
       throw error;
     }
 
@@ -152,14 +203,16 @@ export class GameClient extends EventEmitter {
     this.recvSeqNo = null;
     this.nextAckSeqNo = null;
 
-    socket.onmessage = (event) => this.onMessage(event.data);
-    socket.onclose = (event) => this.onClose(event);
-    socket.onerror = () => this.emit('error', new Error('socket error'));
+    socket.onmessage = (event) => { if (this.socket === socket) this.onMessage(event.data); };
+    socket.onclose = (event) => { if (this.socket === socket) this.onClose(event); };
+    socket.onerror = () => { if (this.socket === socket) this.failConnection('游戏连接网络异常', 'network'); };
 
     this.setState('READY', `player=${body.playerInfo?.nickname ?? ''} initSeqNo=${body.initSeqNo}`);
+    if (this.stopping || this.socket !== socket) throw Object.assign(new Error('client stopped'), { recoverable: false });
     this.lastPingTimestamp = 0;
-    this.sendPing(Date.now());
-    this.tickTimer = setInterval(() => this.tick(), TICK_INTERVAL_MS);
+    try { this.sendPing(Date.now()); }
+    catch (error) { this.failConnection('发送心跳失败：' + error.message, 'network'); throw error; }
+    this.tickTimer = setInterval(() => { if (this.socket === socket) this.tick(); }, TICK_INTERVAL_MS);
     this.emit('login', body);
     return body;
   }
@@ -175,6 +228,8 @@ export class GameClient extends EventEmitter {
     const frame = this.codec.encode(name, seq, body || {});
     this.emit('frame', { dir: 'out', name, seq, bytes: frame, body });
     this.socket.send(frame);
+    this.rememberFrame('out', frame);
+    try { this.emit('sent', { dir: 'out', name, seq }); } catch { /* 诊断观察者不能改变已发送请求的结果。 */ }
     return seq;
   }
 
@@ -183,21 +238,30 @@ export class GameClient extends EventEmitter {
     const frame = this.codec.encode(name, 0, body || {});
     this.emit('frame', { dir: 'out', name, seq: 0, bytes: frame, body });
     this.socket.send(frame);
+    this.rememberFrame('out', frame);
+    try { this.emit('sent', { dir: 'out', name, seq: 0 }); } catch { /* 诊断观察者不能中断连接。 */ }
     return true;
   }
 
   // 页面只读请求插在队列任务的两次请求之间：先拦住新的普通请求，等在途请求都有结果再发送。
   // PromptResponse 没有请求编号，必须保持同一时刻只有一方在途，拒绝才不会记到别的请求头上。
   // 只能用于不改变游戏状态的读取。
-  interleaveRead(work) {
+  interleaveRead(work, { whileCurrent } = {}) {
     const run = async () => {
+      if (whileCurrent && !whileCurrent()) return;
       let open;
       this.readGate = new Promise((resolve) => { open = resolve; });
       const deadline = Date.now() + READ_GATE_LIMIT_MS;
       const release = () => { clearTimeout(limit); this.readGate = null; open(); };
-      const limit = setTimeout(release, READ_GATE_LIMIT_MS);
+      // Background discovery has bounded request timeouts and drains its whole
+      // batch. Never release its gate while a reply could reach another caller.
+      const limit = whileCurrent ? null : setTimeout(release, READ_GATE_LIMIT_MS);
       try {
-        while (this.connected && Date.now() < deadline && (this.pending.length || this.watchers.length)) await sleep(5);
+        while (this.connected && Date.now() < deadline && (this.pending.length || this.watchers.length)) {
+          if (whileCurrent && !whileCurrent()) return;
+          await sleep(5);
+        }
+        if (whileCurrent && (!whileCurrent() || !this.connected || this.pending.length || this.watchers.length)) return;
         return await readScope.run(this, work);
       } finally {
         release();
@@ -214,10 +278,12 @@ export class GameClient extends EventEmitter {
     return this.readGate !== null && readScope.getStore() !== this;
   }
 
-  request(name, body, responseName = `${name.slice(0, -7)}Response`, timeout = 15000) {
-    if (this.heldByRead()) return this.readGate.then(() => this.request(name, body, responseName, timeout));
+  request(name, body, responseName = `${name.slice(0, -7)}Response`, timeout = 15000, beforeSend) {
+    if (this.heldByRead()) return this.readGate.then(() => this.request(name, body, responseName, timeout, beforeSend));
     return new Promise((resolve, reject) => {
+      beforeSend?.();
       const entry = { name, responseName, resolve, reject, timer: null, order: this.sendOrder };
+      if (name === 'SendChatRequest' && channelType(body?.channel) === 2) entry.requiresGuild = true;
       entry.timer = setTimeout(() => {
         this.pending = this.pending.filter((item) => item !== entry);
         reject(new Error(`timeout waiting for ${[responseName].flat().join(' or ')} (sent ${name})`));
@@ -236,8 +302,13 @@ export class GameClient extends EventEmitter {
 
   // 有一部分请求服务端没有配套的 *Response，成功时静默，失败时只推一条 PromptResponse。
   // 这类请求用 sendWatch：发送后守着 prompt 一小段时间，守到了就是被拒，没守到就当作成功。
-  sendWatch(name, body, { window = 350 } = {}) {
-    if (this.heldByRead()) return this.readGate.then(() => this.sendWatch(name, body, { window }));
+  sendWatch(name, body, { window = 350, beforeSend } = {}) {
+    if (this.heldByRead()) return this.readGate.then(() => this.sendWatch(name, body, { window, beforeSend }));
+    // 插入的页面读取可能晚于操作复核；在真正发送前再检查暂停和确认时效。
+    if (beforeSend) {
+      try { beforeSend(); }
+      catch (error) { throw Object.assign(new Error(error.message, { cause: error }), { notSent: true }); }
+    }
     const order = this.sendOrder;
     this.sendOrder += 1;
     const seq = this.send(name, body);
@@ -260,7 +331,7 @@ export class GameClient extends EventEmitter {
     const error = new Error(`server prompt: ${reason}`);
     error.prompt = body;
     const firstEligible = entries => promptName === 'NO_GUILD'
-      ? entries.find(entry => MEMBER_REQUESTS.has(entry.name)) : entries[0];
+      ? entries.find(entry => entry.requiresGuild || MEMBER_REQUESTS.has(entry.name)) : entries[0];
     const pendingEntry = firstEligible(this.pending);
     const firstWatch = firstEligible(this.watchers);
     const watcher = firstWatch && (!pendingEntry || firstWatch.order < pendingEntry.order) ? firstWatch : null;
@@ -280,8 +351,14 @@ export class GameClient extends EventEmitter {
   }
 
   sendPing(timestamp) {
+    // 重试保留旧 nonce，迟到的有效应答仍能确认连接；连续失败最多保留三项。
+    while (this.pingAttempts.has(timestamp)) timestamp++;
     this.lastPingTimestamp = timestamp;
-    this.sendNoSeq('PingRequest', { clientTimestamp: timestamp });
+    this.pingAttempts.set(timestamp, this.heartbeatNow());
+    if (!this.sendNoSeq('PingRequest', { clientTimestamp: timestamp })) {
+      this.pingAttempts.delete(timestamp);
+      this.lastPingTimestamp = 0;
+    }
   }
 
   tryHandlePong(body) {
@@ -289,40 +366,72 @@ export class GameClient extends EventEmitter {
     // The server echoes our timestamp back as an int64, which decodes to the
     // long-form { low, high } object when no Long library is installed.
     const echoed = toNumber(body?.clientTimestamp);
-    if (echoed !== this.lastPingTimestamp) return false;
+    const sentAt = this.pingAttempts.get(echoed);
+    if (sentAt === undefined) return false;
     const now = Date.now();
     this.lastPingTimestamp = 0;
-    const sample = 0.4 * (now - echoed) + 0.6 * this.latencyMs;
+    const sample = 0.4 * (this.heartbeatNow() - sentAt) + 0.6 * this.latencyMs;
+    this.pingAttempts.clear();
     this.latencyMs = Math.round(Math.max(sample, 0));
     this.serverClockOffsetMs = Math.round(toNumber(body.serverTimestamp) - now + sample / 2);
     this.emit('pong', { latencyMs: this.latencyMs, offsetMs: this.serverClockOffsetMs });
     return true;
   }
 
+  // Only envelope metadata stays in memory; request bodies and login credentials
+  // must never be copied into the recent-message context.
+  rememberFrame(direction, data) {
+    try {
+      const header = inspectGameFrame(data);
+      if (['PingRequest', 'PingResponse', 'Ack', 'Nack'].includes(header?.name)) return;
+      this.recentFrames.push({ direction, name: header?.name ?? null, seq: header?.seq ?? null,
+        bytes: data?.byteLength ?? 0 });
+      if (this.recentFrames.length > 20) this.recentFrames.shift();
+    } catch { /* Diagnostics must not change transport behavior. */ }
+  }
+
+  diagnoseDecodeError(data, error, phase) {
+    try {
+      const bytes = data instanceof Uint8Array ? data : data instanceof ArrayBuffer ? new Uint8Array(data) : null;
+      emitDiagnostic(this, 'protocol-decode-error', {
+        phase, error: error.message, frameBytes: bytes?.byteLength ?? 0,
+        header: inspectGameFrame(data),
+        ...(phase === 'login' || !bytes ? {} : { frame: Uint8Array.from(bytes) }),
+        pending: this.pending.map(({ name, responseName }) => ({ name,
+          responseName: Array.isArray(responseName) ? [...responseName] : responseName })),
+        watchers: this.watchers.map(({ name }) => ({ name })),
+        sendSeqNo: this.sendSeqNo, recvSeqNo: this.recvSeqNo,
+        recentFrames: this.recentFrames.map(frame => ({ ...frame })),
+      });
+    } catch { /* Capturing an error must not prevent disconnect or rejection. */ }
+  }
+
   onMessage(data) {
+    this.rememberFrame('in', data);
     let decoded;
     try {
       decoded = this.codec.decode(data);
     } catch (error) {
-      this.failConnection(`服务器消息解码失败：${error.message}`);
+      this.diagnoseDecodeError(data, error, 'message');
+      this.failConnection(`服务器消息解码失败：${error.message}`, 'protocol');
       return;
     }
     this.lastResponseAt = Date.now();
     const { seq, name, body } = decoded;
-    if (name === 'PingResponse' && this.tryHandlePong(body)) return;
+    if (name === 'PingResponse') { this.tryHandlePong(body); return; }
 
     // The server can report a terminal failure precisely because a sequence is
     // missing. Handle it before rejecting out-of-order business responses.
     if (name === 'ResendFailed' || name === 'SCChannelExpired') {
       this.emit('fatal', { reason: name, seqNo: body.seqNo, detail: body.reason });
-      this.failConnection(name === 'ResendFailed' ? '服务器无法重传缺失消息，请重新连接' : '游戏会话已失效，请重新连接');
+      this.failConnection(name === 'ResendFailed' ? '服务器无法重传缺失消息，请重新连接' : '游戏会话已失效，请重新连接', name === 'ResendFailed' ? 'sequence-gap' : 'kicked');
       return;
     }
     if (!this.handleSeqNo(seq, name)) return;
     if (decoded.skipped) {
       if (!this.warnedAboutSkippedPush) {
         this.warnedAboutSkippedPush = true;
-        this.emit('warn', `当前协议缺少 ${name}，已跳过该推送内容并继续等待业务响应`);
+        this.emit('warn', `可选推送 ${name} 已跳过（${decoded.skipReason || '协议缺少定义'}），挂机不受影响`);
       }
       return;
     }
@@ -359,7 +468,7 @@ export class GameClient extends EventEmitter {
             let retries = 0;
             this.gapTimer = setInterval(() => {
               if (++retries < 3) this.sendNack(this.recvSeqNo);
-              else this.failConnection(`缺少服务器消息序号 ${nextSeqNo(this.recvSeqNo)}，重传未恢复，请重新连接`);
+              else this.failConnection(`缺少服务器消息序号 ${nextSeqNo(this.recvSeqNo)}，重传未恢复，请重新连接`, 'sequence-gap');
             }, 1000);
           }
         }
@@ -396,19 +505,20 @@ export class GameClient extends EventEmitter {
   }
 
   tick() {
-    if (!this.stopping) {
-      const now = Date.now();
-      if (this.connected) {
+    if (!this.stopping && this.connected) {
+      try {
         if (this.lastPingTimestamp > 0) {
-          if (now - this.lastPingTimestamp > PING_TIMEOUT_MS) {
-            this.emit('warn', 'ping timeout');
-            this.lastPingTimestamp = 0;
-            this.failConnection('心跳超时，连接已断开');
+          if (this.heartbeatNow() - this.pingAttempts.get(this.lastPingTimestamp) >= PING_TIMEOUT_MS) {
+            if (this.pingAttempts.size >= MAX_MISSED_PINGS) this.failConnection('连续心跳无应答，连接已断开', 'heartbeat-timeout');
+            else {
+              this.emit('warn', '心跳应答延迟，正在重新探测（' + this.pingAttempts.size + '/' + MAX_MISSED_PINGS + '）');
+              this.sendPing(Date.now());
+            }
           }
         } else {
-          this.sendPing(now);
+          this.sendPing(Date.now());
         }
-      }
+      } catch (error) { this.failConnection('发送心跳失败：' + error.message, 'network'); }
     }
     this.emit('tick', this.snapshot());
   }
@@ -442,19 +552,24 @@ export class GameClient extends EventEmitter {
   }
 
   onClose(event) {
+    this.closeReason ??= 'network';
     this.releaseRequests(`游戏连接已断开（${event?.code ?? ''}）`);
     this.socket = null;
-    this.emit('close', { code: event?.code, reason: event?.reason });
+    this.emit('close', { code: event?.code, reason: event?.reason, cause: this.closeReason });
     if (!this.stopping) this.setState('CLOSED', `code=${event?.code ?? ''}`);
   }
 
   releaseRequests(reason) {
+    this.tournament = undefined;
     clearInterval(this.gapTimer);
     this.gapTimer = null;
     if (this.tickTimer !== null) clearInterval(this.tickTimer);
     if (this.ackTimer !== null) clearTimeout(this.ackTimer);
     this.tickTimer = null;
     this.ackTimer = null;
+    this.lastPingTimestamp = 0;
+    this.pingAttempts.clear();
+    this.nextAckSeqNo = null;
     for (const entry of this.pending.splice(0)) {
       clearTimeout(entry.timer);
       entry.reject(new Error(reason));
@@ -465,16 +580,20 @@ export class GameClient extends EventEmitter {
     }
   }
 
-  failConnection(reason) {
+  failConnection(reason, cause = 'network') {
+    if (this.stopping || (!this.socket && this.closeReason)) return;
+    this.closeReason = cause;
     this.emit('warn', reason);
     this.releaseRequests(reason);
     this.discardSocket('connectionLost');
-    this.emit('close', { reason });
+    this.emit('close', { reason, cause });
     this.setState('CLOSED', reason);
   }
 
   stop() {
     this.stopping = true;
+    this.closeReason = 'stopped';
+    this.loginAbort?.();
     this.releaseRequests('client stopped');
     this.discardSocket('stop');
     this.setState('STOPPED');

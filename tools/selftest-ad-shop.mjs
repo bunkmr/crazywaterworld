@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { claimAdShop } from '../src/ad-shop.mjs';
+import { adAccess, claimAdShop } from '../src/ad-shop.mjs';
 
 const NOW = 100, TOMORROW = 10000;
 function fixture({ vip = 3, firstCharge = false, max = [2, 1] } = {}) {
@@ -31,6 +31,7 @@ function fixture({ vip = 3, firstCharge = false, max = [2, 1] } = {}) {
   const options = {
     clientInfo: { channelId: '1400', appId: '14021170', originVersion: '' }, language: 'zh_CN',
     player: { level: 10, vip: { vipLevel: vip } }, enabled: () => enabled, report: e => log.push(e),
+    getSettings: () => ({ ads: { noPrivilege: false, waitSeconds: 0.01 } }),
     schedule: {
       due: key => { assert.equal(key, 'adShop'); return now >= until; },
       now: () => now, nextDay: () => TOMORROW, defer: (key, time) => { assert.equal(key, 'adShop'); until = time; },
@@ -44,7 +45,11 @@ function fixture({ vip = 3, firstCharge = false, max = [2, 1] } = {}) {
 const names = f => f.calls.map(call => call[0]);
 for (const via of ['VIP', '首充']) {
   const f = fixture({ vip: via === 'VIP' ? 3 : 0, firstCharge: via === '首充' });
-  if (via === '首充') f.options.clientInfo = { channelId: '1422', appId: '14021167', originVersion: '' };
+  f.options.clientInfo = { channelId: 'new', appId: 'other' };
+  if (via === 'VIP') f.options.clientInfo.originVersion = '1.9.4.434';
+  f.config.tables.AdvChannelCfg.data.push({ key: 'new', isOpen: true, minAppVersion: '1.11.6' });
+  f.options.language = 'en';
+  Object.assign(f.options.player, { channelId: '1422', appId: '14021167' });
   await Promise.all([f.run(), f.run()]);
   assert.deepEqual(f.products.map(p => p.gotTimes), [2, 1]);
   assert.equal(f.log.filter(row => row.ok).length, 3);
@@ -58,26 +63,42 @@ for (const via of ['VIP', '首充']) {
 }
 {
   const f = fixture({ vip: 2 });
+  assert.equal((await adAccess(f.client, f.config.tables, f.options)).waitMs, 15000, '旧账号没有ads配置时默认等待15秒');
+  f.calls.length = 0;
   await f.run();
-  assert.deepEqual(names(f), ['FirstChargeRequest']);
-  assert.match(f.log[0].reason, /没有免广告权益/);
+  assert.deepEqual(f.products.map(p => p.gotTimes), [2, 1]);
+  assert(names(f).includes('FirstChargeRequest'));
   assert(f.until() > NOW);
 }
 for (const change of [
   f => { f.options.player.level = 8; },
-  f => { f.options.language = 'en'; },
   f => { f.options.clientInfo.channelId = 'unknown'; },
-  f => { f.options.clientInfo.appId = 'other'; },
-  f => { f.options.player.channelId = '1422'; },
   f => { f.config.tables.AdvChannelCfg.data[0].isOpen = false; },
-  f => { f.config.tables.AdvChannelCfg.data[0].minAppVersion = '1.2.0'; },
-  f => { f.config.tables.AdvChannelCfg.data[0].minAppVersion = '1.2.0'; f.options.clientInfo.originVersion = '1.1.99'; },
 ]) {
   const f = fixture();
   change(f);
   await f.run();
   assert.equal(f.calls.length, 0);
   assert.equal(f.log[0].skipped, true);
+}
+{
+  const f = fixture({ vip: 0 });
+  f.options.clientInfo.appId = 'other';
+  await f.run();
+  assert.deepEqual(f.products.map(p => p.gotTimes), [2, 1], '客户端应用 ID 不在内置名单时仍按等待流程领取');
+  assert(names(f).includes('WatchAdvRequest'));
+}
+for (const change of [
+  f => { f.options.player.channelId = '1422'; f.options.player.appId = '14021167'; },
+  f => { f.options.language = 'en'; },
+]) {
+  const f = fixture({ vip: 0 });
+  change(f);
+  f.options.getSettings = () => ({ ads: { waitSeconds: 0.04 } });
+  const started = Date.now();
+  await f.run();
+  assert(Date.now() - started >= 40, '无免广告权益时仍须等待设定秒数后领取');
+  assert.deepEqual(f.products.map(p => p.gotTimes), [2, 1], '语言或角色渠道身份不在本地限制领取');
 }
 {
   const f = fixture();
@@ -87,8 +108,6 @@ for (const change of [
 }
 {
   const f = fixture({ max: [1] });
-  f.config.tables.AdvChannelCfg.data[0].minAppVersion = '1.2';
-  f.options.clientInfo.originVersion = '1.10';
   f.products[0].gotTimes = 1;
   await f.run();
   assert.deepEqual(names(f), ['AdvShopInfoRequest']);
@@ -97,8 +116,10 @@ for (const change of [
 {
   const f = fixture({ firstCharge: false, vip: 1 });
   f.products[0].reward = true;
+  const access = await adAccess(f.client, f.config.tables, f.options);
+  assert.equal(access.waitMs, 15000, '商品奖励标记不能当作免广告权益，仍须等待');
   await f.run();
-  assert.deepEqual(names(f), ['FirstChargeRequest'], '商品奖励标记不能当作免广告权益');
+  assert(names(f).includes('GotAdvRewardRequest'));
 }
 {
   const f = fixture({ max: [4, 1] });
@@ -124,5 +145,6 @@ for (const interrupt of ['取消', '跨日', '服务端拒绝']) {
   };
   await f.run();
   assert(!names(f).includes('GotAdvRewardRequest'));
+  if (interrupt === '服务端拒绝') assert.equal(f.log[0].error, 'server prompt: feature locked');
 }
 console.log('ad shop ok: channel and privilege checks, daily limits, per-item confirmation, cancellation and retry');

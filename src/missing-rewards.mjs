@@ -2,6 +2,8 @@ import {createHash} from 'node:crypto';
 import { normalize } from './worlds.mjs';
 import { claimOnce } from './extra-free-rewards.mjs';
 import { exactAutomationId, automationWireId } from './automation-policy.mjs';
+import { weeklyActivityEnabled } from './activity-automation.mjs';
+import { readReportSnapshot } from './campaign-reports.mjs';
 
 const signature=values=>createHash('sha256').update(JSON.stringify(values)).digest('hex');
 const rows=(config,name)=>config?.tables?.[name]?.data??[];
@@ -19,7 +21,7 @@ export function rewardData(value,key=''){
 const read=(c,name,body={})=>c.request(name+'Request',body,name+'Response').then(rewardData);
 const reward=r=>r?.reward?.asset?.some(a=>Number(a.num)>0)||['hero','antique','equipIds','badge','tickets','supply'].some(k=>r?.[k]?.length>0);
 const wait=(report,label,reason)=>report({label,skipped:true,reason});
-export const weekActivityNames={1:'勇士战令',2:'累计充值',3:'英雄升星',4:'幸运转盘',5:'周订单',6:'芯片活动',7:'周翻牌'};
+export const weekActivityNames={1:'勇士战令',2:'累计充值',3:'英雄升星',4:'幸运转盘',5:'不差钱商人',6:'芯片活动',7:'周翻牌'};
 export async function readWeekCalendar(client){
  const data=await read(client,'WeekInfo');
  if(!Array.isArray(data.activityTime))throw Error('活动日历未完整返回');
@@ -59,25 +61,53 @@ export async function claimFestivalActive(client,config,{enabled,ledger,report})
  }
  if(!found)wait(report,label,'当前未同步到开放的酆都签到活动');
 }
-export async function claimReportRewards(client,config,{enabled,ledger,report}){
- const label='邮件战报一键领取';
- const readAll=async()=>{const all=[];let total=Infinity;
- for(let pageNo=0;pageNo<200&&all.length<total;pageNo++){
-  if(!enabled())throw Error('战报领取已暂停');const page=await read(client,'CampaignReports',{pageNo});
-  if(!Array.isArray(page.reports)||!integer(page.total))throw Error('战报列表未完整返回');
-  total=page.total;if(!page.reports.length)break;all.push(...page.reports);
- }
- if(all.length<total)throw Error('战报列表未读取完整，未发送一键领取');
- return all;};
- const all=await readAll();
- for(const [saved,r]of Object.entries(ledger.keyRecords()))if(!r.confirmed&&r.details?.request==='QuickGotCampaignReportRequest'){
-  if(r.details.claimIds?.length&&r.details.claimIds.every(id=>all.some(x=>exactAutomationId(x.uid)===id&&x.received===true)))ledger.resolveKey(saved,true);
-  else return wait(report,label,'前次战报领取结果未确认，新增战报也暂不重复提交一键领取');
- }
- const pending=all.filter(r=>r.received===false&&(r.rewards?.assetPackage?.asset?.some(a=>Number(a.num)>0)||['heroes','equips','badge','antiques','supplies'].some(k=>r.rewards?.[k]?.length>0)));
- if(!pending.length)return wait(report,label,'当前战报没有待领取奖励');
- const ids=pending.map(r=>exactAutomationId(r.uid));if(ids.some(id=>!id))throw Error('战报编号未确认');
- await claimOnce(client,{ledger,key:'report-all:'+signature(ids.sort()),title:label+' · '+pending.length+' 份',request:'QuickGotCampaignReportRequest',body:{all:true},enabled,report,details:{claimIds:ids},verify:async r=>{if(!reward(r))return false;const latest=await readAll();return ids.every(id=>latest.some(x=>exactAutomationId(x.uid)===id&&x.received===true));}});
+const reportClaimsActive = new WeakSet();
+export async function claimReportRewards(client,config,{enabled,ledger,report,beforeSend,requireComplete=false}){
+  const label = '邮件战报一键领取', request = 'QuickGotCampaignReportRequest';
+  if (!enabled()) return;
+  if (!ledger?.keyRecords || !ledger?.reserve) return wait(report, label, '领取记录不可用');
+  if (reportClaimsActive.has(client)) return wait(report, label, '战报领取正在核对，未并发提交');
+  reportClaimsActive.add(client);
+  try {
+    let snapshot = await readReportSnapshot(client, enabled);
+    if (requireComplete && !snapshot.complete) return wait(report, label, snapshot.reason);
+    for (const [saved, record] of Object.entries(ledger.keyRecords())) {
+      if (record.confirmed || record.details?.request !== request) continue;
+      const ids = record.details.claimIds;
+      if (Array.isArray(ids) && ids.length && ids.every(id => snapshot.reports.get(id)?.received === true)) ledger.resolveKey(saved, true);
+      else return wait(report, label, '前次战报领取结果未确认，新增战报也暂不重复提交领取');
+    }
+    const pending = [...snapshot.reports].filter(([, row]) => row.received === false && (
+      row.rewards?.assetPackage?.asset?.some(asset => Number(normalize(asset.num)) > 0)
+      || ['heroes','equips','badge','antiques','supplies'].some(key => row.rewards?.[key]?.length > 0)
+    )).map(([id]) => id);
+    if (!pending.length) return wait(report, label, snapshot.complete ? '当前战报没有待领取奖励'
+      : snapshot.reason + '；已读取范围没有待领奖励，其余战报待同步');
+
+    // 完整快照保留一键领取；缺页时仅提交已知编号，每批最多一页的数量。
+    const all = snapshot.complete;
+    const batchSize = all ? pending.length : 10;
+    for (let offset = 0; offset < pending.length && enabled(); offset += batchSize) {
+      const ids = pending.slice(offset, offset + batchSize).filter(id => snapshot.reports.get(id)?.received === false);
+      if (!ids.length) continue;
+      const before = snapshot;
+      const result = await claimOnce(client, {
+        ledger, key: (all ? 'report-all:' : 'report-ids:') + signature([...ids].sort()),
+        title: label + ' · 本批 ' + ids.length + ' 份', request,
+        body: all ? { all: true } : { all: false, campaignId: ids.map(automationWireId) },
+        enabled, beforeSend, details: { claimIds: ids, all },
+        report: entry => report(!all && entry.ok ? { ...entry, partial: true,
+          reason: `已确认本批 ${ids.length} 份；${before.reason || '本次按已读取编号领取'}，其余战报待同步` } : entry),
+        verify: async reply => {
+          if (!reward(reply)) return false;
+          // 请求已发送后仍完成只读确认；暂停不会导致重新提交。
+          snapshot = await readReportSnapshot(client, () => true);
+          return ids.every(id => snapshot.reports.get(id)?.received === true);
+        },
+      });
+      if (!result) break;
+    }
+  } finally { reportClaimsActive.delete(client); }
 }
 // 累计奖励会重新增长；金额不是一次领取的唯一标识。此锁只保护尚未完成的请求。
 const leagueCollectActive=new WeakSet();
@@ -124,26 +154,31 @@ export async function claimLeagueCollect(client,config,{enabled,ledger,report}){
   }
  }finally{leagueCollectActive.delete(client);}
 }
-export async function claimLeaguePass(client,config,{enabled,ledger,report}){
- const label='积分赛战令奖励',league=await read(client,'LeagueInfo'),state=await read(client,'LeagueBattlePassInfo');
+export function claimableLeaguePassTiers(config,league,state){
  if(!integer(state.score)||!Array.isArray(state.got)||!integer(league.roomDan)||!integer(league.settleTime))throw Error('积分赛战令状态未确认');
  const tiers=rows(config,'LeaguePassCfg').filter(r=>r.dan===league.roomDan&&r.reqScore<=state.score);
- const claimable=tiers.filter(t=>{const got=state.got.find(r=>r.id===t.rwdId);return t.freeReward?.length&&!got?.freeGot||state.activePay&&t.payReward?.length&&!got?.payGot;});
+ return tiers.filter(t=>{const got=state.got.find(r=>r.id===t.rwdId);return t.freeReward?.length&&!got?.freeGot||state.activePay&&t.payReward?.length&&!got?.payGot;});
+}
+export async function claimLeaguePass(client,config,{enabled,ledger,report}){
+ const label='积分赛战令奖励',league=await read(client,'LeagueInfo'),state=await read(client,'LeagueBattlePassInfo');
+ const claimable=claimableLeaguePassTiers(config,league,state);
  if(!claimable.length)return wait(report,label,'当前积分 '+state.score+'，暂无可领取档位');
  await claimOnce(client,{ledger,key:'league-pass:'+league.settleTime+':'+league.roomDan+':'+state.activePay+':'+signature(claimable.map(t=>t.rwdId)),title:label,request:'LeagueGotPassRewardRequest',response:'LeagueGotPassRewardResponse',enabled,report,verify:async r=>{
   const after=await read(client,'LeagueBattlePassInfo');return reward(r)&&claimable.every(t=>{const got=after.got?.find(g=>g.id===t.rwdId);return (!t.freeReward?.length||got?.freeGot)&&(!state.activePay||!t.payReward?.length||got?.payGot);});
  }});
 }
-export async function claimWeekSupply(client,config,{enabled,ledger,report}){
+export async function claimWeekSupply(client,config,{enabled,ledger,report,getSettings}){
  const calendar=await readWeekCalendar(client),open=calendar.filter(e=>e.stage==='进行中'&&[4,6,7].includes(e.type));
  if(!open.length)return wait(report,'周活动补给免费礼包','当前没有开放的转盘、芯片或翻牌补给');
  for(const event of open){
   if(!enabled())return;
+  const allowed = () => enabled() && weeklyActivityEnabled(getSettings?.(), event.type) && now(client) < event.endTime;
+  if(!allowed())continue;
   const [info,table,request]=event.type===4?['WeekLotteryInfo','WeekLotteryPackCfg','WeekLotteryFreePackRequest']:event.type===6?['WeekChipInfo','WeekChipPackCfg','WeekChipGotFreeRequest']:['WeekUniqueLottery','WeekUniquePackCfg','GotUniqueLotteryFreeRequest'];
   const cfg=rows(config,table).find(r=>r.price===0&&(event.type===6?(r.buyLimit??r.limitedTimes):r.limitedTimes)>0);if(!cfg)throw Error(event.name+'免费礼包配置未确认');
   const got=s=>event.type===7?s.gotFree===true:event.type===6?(s.gifts?.find(g=>g.giftId===cfg.packId)?.paidTimes??0)>=(cfg.buyLimit??cfg.limitedTimes):(s.gift?.find(g=>g.giftId===cfg.packId)?.gotTimes??0)>=cfg.limitedTimes;
   const before=await read(client,info);if(event.type===7?typeof before.gotFree!=='boolean':!Array.isArray(event.type===6?before.gifts:before.gift))throw Error('补给礼包领取状态未完整返回');
   const label=event.name+' · 补给免费礼包';if(got(before)){wait(report,label,'本期当前免费礼包已领取');continue;}
-  await claimOnce(client,{ledger,key:'week-supply:'+event.type+':'+event.startTime+':'+day(client),title:label,request,enabled:()=>enabled()&&now(client)<event.endTime,report,verify:async r=>reward(r)&&got(await read(client,info))});
+  await claimOnce(client,{ledger,key:'week-supply:'+event.type+':'+event.startTime+':'+day(client),title:label,request,enabled:allowed,report,verify:async r=>reward(r)&&got(await read(client,info))});
  }
 }
