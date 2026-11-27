@@ -313,6 +313,13 @@
   .peerText span {
     color: var(--muted-foreground);
   }
+  .unreadDot {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--primary);
+  }
   @media (max-width: 768px) {
     .panel {
       height: 100%;

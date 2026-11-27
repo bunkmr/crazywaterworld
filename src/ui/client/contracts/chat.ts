@@ -46,6 +46,39 @@ export function parseChatEmojis(value: unknown) {
   return { items, groups, owner: value.owner, hint: value.hint };
 }
 
+export function parseChatGroups(value: unknown) {
+  if (!isRecord(value) || !Array.isArray(value.rows))
+    throw Error("群聊列表格式无效");
+  const rows = value.rows.map((item: unknown) => {
+    if (
+      !isRecord(item) ||
+      typeof item.id !== "string" ||
+      !/^[1-9]\d*$/.test(item.id) ||
+      typeof item.name !== "string" ||
+      typeof item.memberCount !== "number" ||
+      typeof item.unread !== "boolean"
+    )
+      throw Error("群聊格式无效");
+    const preview =
+      isRecord(item.preview) &&
+      typeof item.preview.text === "string" &&
+      typeof item.preview.time === "number"
+        ? { text: item.preview.text, time: item.preview.time }
+        : null;
+    return {
+      id: item.id,
+      name: item.name,
+      memberCount: item.memberCount,
+      unread: item.unread,
+      announcementUnread: item.announcementUnread === true,
+      muted: item.muted === true,
+      pinned: item.pinned === true,
+      preview,
+    };
+  });
+  return { rows };
+}
+
 export function parseChat(data: unknown) {
   if (
     !isRecord(data) ||

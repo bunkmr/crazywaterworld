@@ -6,6 +6,7 @@ import {
   MessageCircle,
   Send,
   Shield,
+  Users,
   X,
 } from "lucide-react";
 import type { CSSProperties } from "react";
@@ -14,7 +15,11 @@ import { createRoot } from "react-dom/client";
 import { useStore } from "zustand";
 import { Button } from "../../button";
 import { Input } from "../../input";
-import { parseChat, parseChatProfile } from "../contracts/chat";
+import {
+  parseChat,
+  parseChatGroups,
+  parseChatProfile,
+} from "../contracts/chat";
 import { ApiError, createAccountRequest } from "../lib/api";
 import { getConsoleStore } from "../lib/console-store";
 import { formatGameTime } from "../lib/time";
@@ -26,9 +31,11 @@ const channels = [
   ["system", "系统", Megaphone],
   ["private", "私聊", MessageCircle],
   ["guild", "联盟", Shield],
+  ["group", "群聊", Users],
 ] as const;
 type Channel = (typeof channels)[number][0];
 type Peer = { id: string; name: string };
+type Group = { id: string; name: string };
 type ProfileTarget = Peer & { avatar: string; own: boolean };
 
 function Avatar({ src, name }: { src: string; name: string }) {
@@ -216,27 +223,37 @@ function ProfileDialog({
   );
 }
 
+type GroupRow = ReturnType<typeof parseChatGroups>["rows"][number];
+
 function Feed({
   account,
   channel,
   peer,
+  group,
   openPeer,
+  openGroup,
   inspect,
 }: {
   account: string;
   channel: Channel;
   peer: Peer | null;
+  group: Group | null;
   openPeer: (peer: Peer) => void;
+  openGroup: (group: Group) => void;
   inspect: (target: ProfileTarget) => void;
 }) {
   const [data, setData] = useState<ReturnType<typeof parseChat> | null>(null);
+  const [groups, setGroups] = useState<GroupRow[] | null>(null);
   const [error, setError] = useState("");
-  const list = channel === "private" && !peer;
+  const list =
+    (channel === "private" && !peer) || (channel === "group" && !group);
   const peerId = peer?.id;
+  const groupId = group?.id;
   useEffect(() => {
     const controller = new AbortController();
     const query = new URLSearchParams({ channel });
     if (peerId) query.set("peer", peerId);
+    if (groupId) query.set("group", groupId);
     const request = createAccountRequest(account);
     let busy = false,
       dirty = false;
@@ -249,16 +266,27 @@ function Feed({
       }
       busy = true;
       try {
-        const result = parseChat(
-          await request(`/api/chat?${query}`, { signal: controller.signal }),
-        );
-        if (!controller.signal.aborted) {
-          setData(result);
-          setError("");
+        if (channel === "group" && !groupId) {
+          const result = parseChatGroups(
+            await request("/api/chat/groups", { signal: controller.signal }),
+          );
+          if (!controller.signal.aborted) {
+            setGroups(result.rows);
+            setError("");
+          }
+        } else {
+          const result = parseChat(
+            await request(`/api/chat?${query}`, { signal: controller.signal }),
+          );
+          if (!controller.signal.aborted) {
+            setData(result);
+            setError("");
+          }
         }
       } catch (failure) {
         if (!controller.signal.aborted) {
           setData(null);
+          setGroups(null);
           setError(failure instanceof Error ? failure.message : "读取聊天失败");
         }
       } finally {
@@ -294,7 +322,7 @@ function Feed({
       window.removeEventListener("cw-chat-update", changed);
       document.removeEventListener("visibilitychange", queueRead);
     };
-  }, [account, channel, peerId]);
+  }, [account, channel, peerId, groupId]);
 
   return (
     <>
@@ -314,13 +342,57 @@ function Feed({
               </Button>
             </div>
           )}
-          {!error && !data?.rows.length && (
+          {!error && channel === "group" && list && !groups?.length && (
+            <p className={styles.empty} role="status">
+              {!groups ? "正在读取…" : "暂无群聊"}
+            </p>
+          )}
+          {!error && !(channel === "group" && list) && !data?.rows.length && (
             <p className={styles.empty} role="status">
               {!data
                 ? "正在读取…"
-                : data.hint || (list ? "暂无私聊会话" : "当前频道暂无消息")}
+                : data.hint ||
+                  (list
+                    ? channel === "group"
+                      ? "暂无群聊"
+                      : "暂无私聊会话"
+                    : "当前频道暂无消息")}
             </p>
           )}
+          {list &&
+            channel === "group" &&
+            groups?.map((row) => (
+              <div className={styles.peer} key={row.id}>
+                <button
+                  type="button"
+                  className={styles.peerLink}
+                  onClick={() => openGroup({ id: row.id, name: row.name })}
+                >
+                  <span className={styles.peerText}>
+                    <strong>{row.name}</strong>
+                    <span>
+                      {row.preview?.text || "暂无消息"}
+                      {row.memberCount ? ` · ${row.memberCount} 人` : ""}
+                    </span>
+                  </span>
+                  {row.preview?.time ? (
+                    <time
+                      dateTime={new Date(row.preview.time * 1000).toISOString()}
+                    >
+                      {formatGameTime(row.preview.time * 1000).slice(5, 16)}
+                    </time>
+                  ) : null}
+                  {row.unread ? (
+                    <span
+                      className={styles.unreadDot}
+                      role="img"
+                      aria-label="未读"
+                    />
+                  ) : null}
+                  <ChevronRight size={16} aria-hidden="true" />
+                </button>
+              </div>
+            ))}
           {data?.rows.map((row) => {
             const date = row.time ? formatGameTime(row.time * 1000) : "";
             const stamp = (
@@ -425,7 +497,12 @@ function Feed({
         </div>
       </div>
       {data && !data.hint && channel !== "system" && !list && (
-        <Composer account={account} channel={channel} peer={peer} />
+        <Composer
+          account={account}
+          channel={channel}
+          peer={peer}
+          group={group}
+        />
       )}
     </>
   );
@@ -435,10 +512,12 @@ function Composer({
   account,
   channel,
   peer,
+  group,
 }: {
   account: string;
   channel: Channel;
   peer: Peer | null;
+  group: Group | null;
 }) {
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
@@ -466,6 +545,7 @@ function Composer({
           confirm: true,
           channel,
           peer: peer?.id ?? null,
+          group: group?.id ?? null,
           ...content,
         }),
       });
@@ -516,9 +596,11 @@ function Composer({
         placeholder={
           peer
             ? `发给 ${peer.name}`
-            : channel === "guild"
-              ? "在联盟频道发言"
-              : "在世界频道发言"
+            : group
+              ? `在「${group.name}」发言`
+              : channel === "guild"
+                ? "在联盟频道发言"
+                : "在世界频道发言"
         }
         aria-label="聊天消息"
         autoComplete="off"
@@ -551,11 +633,18 @@ function ChatPanel({
 }) {
   const [channel, setChannel] = useState<Channel | null>(null);
   const [peer, setPeer] = useState<Peer | null>(null);
+  const [group, setGroup] = useState<Group | null>(null);
   const [profile, setProfile] = useState<ProfileTarget | null>(null);
   function openPeer(target: Peer) {
     setProfile(null);
     setChannel("private");
+    setGroup(null);
     setPeer(target);
+  }
+  function openGroup(target: Group) {
+    setProfile(null);
+    setPeer(null);
+    setGroup(target);
   }
   return (
     <div className={styles.panel}>
@@ -570,6 +659,7 @@ function ChatPanel({
               onClick={() => {
                 setChannel(id);
                 setPeer(null);
+                setGroup(null);
               }}
             >
               <Icon aria-hidden="true" />
@@ -587,17 +677,28 @@ function ChatPanel({
           <strong>{peer.name}</strong>
         </div>
       )}
+      {group && !hint && (
+        <div className={styles.thread}>
+          <Button variant="ghost" size="sm" onClick={() => setGroup(null)}>
+            <ChevronLeft aria-hidden="true" />
+            群聊列表
+          </Button>
+          <strong>{group.name}</strong>
+        </div>
+      )}
       {hint || !account || !channel ? (
         <p className={styles.empty} role="status">
           {hint || "请选择频道查看聊天记录。"}
         </p>
       ) : (
         <Feed
-          key={channel + (peer?.id || "")}
+          key={channel + (peer?.id || "") + (group?.id || "")}
           account={account}
           channel={channel}
           peer={peer}
+          group={group}
           openPeer={openPeer}
+          openGroup={openGroup}
           inspect={setProfile}
         />
       )}

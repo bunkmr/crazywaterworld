@@ -1,11 +1,11 @@
 import { exactAutomationId, automationWireId } from './automation-policy.mjs';
 import { iconEntry } from './art.mjs';
-import { channelType } from './chat-wire.mjs';
+import { channelGroupId, channelType } from './chat-wire.mjs';
 import { toNumber } from './client.mjs';
 import { createGuildNameResolver } from './guild-name.mjs';
 
 const LIMIT = 100; // 游戏每个频道保留最近 100 条。
-const channels = new Set(['world', 'system', 'private', 'guild']);
+const channels = new Set(['world', 'system', 'private', 'guild', 'group']);
 
 function systemText(content, config, player, protocol, guildName) {
   const id = content.systemMsgId;
@@ -185,6 +185,11 @@ export function createGameChat(client, { player, config, changed }) {
       changed(['guild']);
       return;
     }
+    if (name === 'SCGroupChatEvent' || name === 'SCGroupChatMsgDeleted' || name === 'SCChatRecall') {
+      // 成员变动/撤删消息会改群列表预览或未读，允许前端重新拉取。
+      changed(['group', 'groups']);
+      return;
+    }
     const dirty = new Set();
     if (name === 'SCPrivateChatMessage') {
       const chat = body.record;
@@ -195,6 +200,13 @@ export function createGameChat(client, { player, config, changed }) {
     } else if (name === 'SCChatReceive' || name === 'SCBatchChatReceive') {
       for (const { channel, message } of name === 'SCChatReceive' ? [body] : body.messages ?? []) {
         const type = channelType(channel);
+        if (type === 3) {
+          const groupId = channelGroupId(channel, exactAutomationId);
+          if (!groupId) continue;
+          append('group/' + groupId, publicRow(message), dirty);
+          if (feeds.has('group/' + groupId) || feeds.has('groups')) dirty.add('group');
+          continue;
+        }
         if (type !== 1 && type !== 2) continue;
         const system = message?.content?.systemMsgId;
         const key = type === 2 ? 'guild' : system ? 'system' : 'world';
@@ -238,7 +250,29 @@ export function createGameChat(client, { player, config, changed }) {
           level: info.pet.level || 0, star: info.pet.star || 0 } : null };
     });
   }
-  async function history(channel, peerId, current) {
+  // 群聊列表：GroupChatInfo.id 是 int64，统一转成精确字符串给前端。
+  // 未读/公告未读在群列表里是展示信息，不参与自动化判断。
+  async function groups(schedule, current) {
+    return schedule(async () => {
+      current();
+      const reply = await client.request('GroupChatListRequest', {}, 'GroupChatListResponse');
+      current();
+      const rows = (reply.chat ?? []).map(group => {
+        const id = exactAutomationId(group.id);
+        if (!id) return null;
+        const preview = group.preview?.content;
+        return {
+          id, name: String(group.name || '群聊 ' + id), memberCount: group.memberCount || 0,
+          status: group.status || 1, unread: Boolean(group.hasUnread), announcementUnread: Boolean(group.hasAnnUnread),
+          muted: Boolean(group.muted), pinned: Boolean(group.pinned),
+          preview: preview ? { text: preview.text || (preview.type === 2 ? '［表情］' : ''), time: group.preview.timestamp || 0 } : null,
+        };
+      }).filter(Boolean).sort((a, b) => Number(b.pinned) - Number(a.pinned) || (b.preview?.time || 0) - (a.preview?.time || 0));
+      return { rows };
+    });
+  }
+
+  async function history(channel, peerId, current, groupId) {
     if (peerId) {
       const target = knownPlayer(peerId);
       if (!target || peerId === ownId) throw Error('请从聊天玩家或私聊列表选择会话');
@@ -250,6 +284,12 @@ export function createGameChat(client, { player, config, changed }) {
     if (channel === 'private') {
       const reply = await client.request('PrivateChatListRequest', {}, 'PrivateChatListResponse');
       return (reply.chats ?? []).map(chat => privateRow(chat.peer, chat.record, true));
+    }
+    if (channel === 'group') {
+      if (!exactAutomationId(groupId)) throw Error('请先选择一个群聊');
+      const reply = await client.request('ChatRecordRequest',
+        { channel: { type: 3, id: automationWireId(groupId) } }, 'ChatRecordResponse');
+      return (reply.message ?? []).filter(message => !message.content?.systemMsgId).map(publicRow);
     }
     if (!blocked) {
       const reply = await client.request('BlackListRequest', {}, 'BlackListResponse');
@@ -271,9 +311,14 @@ export function createGameChat(client, { player, config, changed }) {
     }
   }
 
-  async function read(channel, peerId, schedule, current) {
+  async function read(channel, peerId, schedule, current, groupId) {
     if (!channels.has(channel) || (peerId && (channel !== 'private' || !exactAutomationId(peerId)))) throw Error('聊天频道或会话无效');
-    const key = peerId ? 'private/' + peerId : channel;
+    if (channel === 'group') {
+      const id = exactAutomationId(groupId);
+      if (!id) throw Error('请先选择一个群聊');
+      groupId = id;
+    }
+    const key = peerId ? 'private/' + peerId : channel === 'group' ? 'group/' + groupId : channel;
     current();
     if (key === 'guild' && !exactAutomationId(player.guildId)) return { rows: [], hint: '加入联盟后可查看联盟聊天。' };
     let feed = feeds.get(key);
@@ -285,7 +330,7 @@ export function createGameChat(client, { player, config, changed }) {
       if (threads.length > 12) feeds.delete(threads[0]);
       feed.ready = schedule(async () => {
         current();
-        const rows = await history(channel, peerId, current);
+        const rows = await history(channel, peerId, current, groupId);
         current();
         feed.rows = latest(mergeHistory(rows.filter(Boolean), feed.rows), key === 'private');
       }).catch(error => {
@@ -300,13 +345,13 @@ export function createGameChat(client, { player, config, changed }) {
       .map(({ signature, emoji, ...row }) => emoji == null ? row
         : { ...row, sticker: iconEntry(emojiById.get(emoji)?.icon)?.thumb || '' });
     const wire = channel === 'guild' ? 2 : 1;
-    const historyHint = !peerId && channel !== 'private' && !historyAvailable(wire) && rows.length === 0
+    const historyHint = !peerId && channel !== 'private' && channel !== 'group' && !historyAvailable(wire) && rows.length === 0
       ? '服务端当前拒绝公共频道历史记录（BUSINESS_BLOCKING），这里先显示已收到的实时消息；工具每 5 分钟自动重试。' : '';
     return { rows, hint: historyHint };
   }
-  async function send({ channel, peer, text, emoji }, schedule, current) {
+  async function send({ channel, peer, group, text, emoji }, schedule, current) {
     if (channel === 'system') throw Error('系统频道只显示公告');
-    if (!['world', 'guild', 'private'].includes(channel)) throw Error('聊天频道无效');
+    if (!['world', 'guild', 'private', 'group'].includes(channel)) throw Error('聊天频道无效');
     const isEmoji = emoji !== undefined, type = isEmoji ? 2 : 1;
     const item = emojiById.get(emoji);
     if (isEmoji) {
@@ -317,6 +362,9 @@ export function createGameChat(client, { player, config, changed }) {
       if (text.length > 150) throw Error('消息不能超过 150 个字');
     }
     const privateChat = channel === 'private';
+    const groupChat = channel === 'group';
+    const groupId = groupChat ? exactAutomationId(group) : null;
+    if (groupChat ? !groupId : group != null) throw Error('群聊对象与所选频道不匹配');
     if (privateChat ? typeof peer !== 'string' || !exactAutomationId(peer) : peer != null)
       throw Error('聊天对象与所选频道不匹配');
     const guildId = exactAutomationId(player.guildId);
@@ -327,9 +375,10 @@ export function createGameChat(client, { player, config, changed }) {
     };
     check();
     const wireChannel = channel === 'guild' ? 2 : 1;
+    const wireGroup = groupChat ? { type: 3, id: automationWireId(groupId) } : null;
     const name = privateChat ? 'PrivateChatSendRequest' : 'SendChatRequest';
     const body = privateChat ? { type, peerPlayerId: automationWireId(peer), ...(isEmoji ? { message: '', emoji } : { message: text }) }
-      : { channel: { type: wireChannel }, content: isEmoji ? { type, attachment: { emoji } } : { type, text, attachment: {} } };
+      : { channel: wireGroup ?? { type: wireChannel }, content: isEmoji ? { type, attachment: { emoji } } : { type, text, attachment: {} } };
     return schedule(async () => {
       if (item?.actId) await loadUnlocks(current);
       let attempted = false, echoed = false;
@@ -341,7 +390,9 @@ export function createGameChat(client, { player, config, changed }) {
             && (isEmoji ? record.emoji === emoji : record.message === text)) echoed = true;
         } else if (!privateChat && (event === 'SCChatReceive' || event === 'SCBatchChatReceive')) {
           const messages = event === 'SCChatReceive' ? [data] : data.messages ?? [];
-          if (messages.some(row => channelType(row.channel) === wireChannel && ownId && exactAutomationId(row.message?.sender?.playerId) === ownId
+          if (messages.some(row => channelType(row.channel) === (groupChat ? 3 : wireChannel)
+            && (!groupChat || channelGroupId(row.channel, exactAutomationId) === groupId)
+            && ownId && exactAutomationId(row.message?.sender?.playerId) === ownId
             && row.message?.content?.type === type
             && (isEmoji ? row.message.content.attachment?.emoji === emoji : row.message.content.text === text))) echoed = true;
         }
@@ -368,5 +419,5 @@ export function createGameChat(client, { player, config, changed }) {
       }
     });
   }
-  return { read, profile, emojis, send };
+  return { read, groups, profile, emojis, send };
 }

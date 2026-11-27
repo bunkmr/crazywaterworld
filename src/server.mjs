@@ -3928,7 +3928,7 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, recover
         }, gameRefresh ? '刷新折扣商店' : '商店购买', { recoverFormation: false }));
         return;
       }
-      if (['GET /api/chat', 'GET /api/chat/profile', 'GET /api/chat/emojis', 'POST /api/chat/send'].includes(route)) {
+      if (['GET /api/chat', 'GET /api/chat/groups', 'GET /api/chat/profile', 'GET /api/chat/emojis', 'POST /api/chat/send'].includes(route)) {
         const id = parsed.searchParams.get('account');
         if (!id) throw Error('请选择聊天账号');
         const { session } = scoped_(parsed);
@@ -3959,9 +3959,14 @@ export function createConsole({ host = '127.0.0.1', port = 17321, onLog, recover
           json(await client.chat.emojis(schedule, current));
           return;
         }
+        if (route === 'GET /api/chat/groups') {
+          json(await client.chat.groups(schedule, current));
+          return;
+        }
         const peerId = parsed.searchParams.get('peer');
+        const groupId = parsed.searchParams.get('group');
         json(route === 'GET /api/chat/profile' ? await client.chat.profile(peerId, schedule, current)
-          : await client.chat.read(parsed.searchParams.get('channel'), peerId, schedule, current));
+          : await client.chat.read(parsed.searchParams.get('channel'), peerId, schedule, current, groupId));
         return;
       }
       if (['GET /api/items', 'GET /api/items/auto', 'POST /api/items/reroll', 'POST /api/items/decide',

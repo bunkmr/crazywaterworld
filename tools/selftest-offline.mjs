@@ -18,6 +18,7 @@ const cases = [
   ['selftest-react-client.mjs'],
   ['selftest-chat.mjs'],
   ['selftest-chat-wire.mjs'],
+  ['selftest-group-chat.mjs'],
   ['selftest-shops.mjs'],
   ['selftest-shops-http.mjs'],
   ['selftest-season-preview.mjs'],

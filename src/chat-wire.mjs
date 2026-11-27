@@ -11,6 +11,12 @@ export function channelType(value) {
   return typeof value === 'number' ? value : (value && typeof value === 'object' ? value.type : undefined);
 }
 
+// 群聊推送channel.id 是 int64；统一交给自动化 ID 规则，避免 BigInt/Long/字符串混乱。
+export function channelGroupId(value, exactAutomationId) {
+  if (channelType(value) !== 3) return null;
+  return exactAutomationId(value?.id) ?? null;
+}
+
 // 取一段 len-delimited 子消息，并推进 reader。
 function take(reader, payload) {
   const length = reader.uint32();
